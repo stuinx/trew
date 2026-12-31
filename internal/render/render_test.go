@@ -168,4 +168,112 @@ func TestRenderServerReuseportDeduplicatedOnSamePort(t *testing.T) {
 	if count := strings.Count(nginx, "listen 443 quic reuseport;"); count != 1 {
 		t.Fatalf("expected 1 quic reuseport on 443, got %d:\n%s", count, nginx)
 	}
+	decoy, ok := byPath[DecoyIndexPath]
+	if !ok || !strings.Contains(decoy, "<!DOCTYPE html>") {
+		t.Fatalf("expected decoy/index.html to be rendered, got %q", decoy)
+	}
+}
+
+func TestRenderServerRproxySAndNftablesL4Relay(t *testing.T) {
+	cfg := config.DefaultServerConfig(config.PresetRelay)
+	cfg.Server.RproxyS = config.RproxySConfig{
+		Enabled:    true,
+		TunnelPort: 24443,
+		UUID:       "77777777-7777-4777-8777-777777777777",
+		TLS:        true,
+		Mappings: []config.PortMapping{
+			{Protocol: "tcp,udp", ExtPort: 28080, IntIP: "192.168.1.10", IntPort: 8080},
+		},
+	}
+	cfg.Server.L4Relays = []config.L4Relay{
+		{
+			ID:         "hk-edge",
+			Enabled:    true,
+			Engine:     "nftables",
+			Network:    "tcp,udp",
+			ListenPort: 30443,
+			TargetHost: "203.0.113.10",
+			TargetPort: 443,
+		},
+	}
+
+	files, err := RenderServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPath := map[string]FileSpec{}
+	for _, f := range files {
+		byPath[f.Path] = f
+	}
+
+	rpSpec, ok := byPath[RproxySServerPath]
+	if !ok {
+		t.Fatalf("missing %s", RproxySServerPath)
+	}
+	var rpDoc map[string]any
+	if err := json.Unmarshal(rpSpec.Content, &rpDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rpDoc["reverse"]; !ok {
+		t.Fatalf("rproxys config missing reverse portal block: %s", string(rpSpec.Content))
+	}
+	rpIns := rpDoc["inbounds"].([]any)
+	if len(rpIns) != 2 {
+		t.Fatalf("expected 2 rproxys inbounds (tunnel + mapping), got %d", len(rpIns))
+	}
+	tunnel := rpIns[0].(map[string]any)
+	ss := tunnel["streamSettings"].(map[string]any)
+	if ss["security"] != "tls" {
+		t.Fatalf("expected tls security on rproxys tunnel, got %v", ss["security"])
+	}
+	sockopt := ss["sockopt"].(map[string]any)
+	if sockopt["tcpUserTimeout"] != float64(15000) {
+		t.Fatalf("expected tcpUserTimeout=15000, got %v", sockopt["tcpUserTimeout"])
+	}
+	mapping := rpIns[1].(map[string]any)
+	if mapping["protocol"] != "dokodemo-door" {
+		t.Fatalf("expected dokodemo-door mapping, got %v", mapping["protocol"])
+	}
+	if !strings.Contains(string(rpSpec.Content), "/var/lib/trew/certs/cert.pem") {
+		t.Fatalf("expected default cert path in rproxys config: %s", string(rpSpec.Content))
+	}
+
+	nft := string(byPath[NftServerPath].Content)
+	for _, want := range []string{
+		"table ip trew {",
+		"chain prerouting {",
+		"tcp dport 30443 dnat to 203.0.113.10:443",
+		"udp dport 30443 dnat to 203.0.113.10:443",
+		"chain postrouting {",
+		"ip daddr 203.0.113.10 tcp dport 443 masquerade",
+		"ip daddr 203.0.113.10 udp dport 443 masquerade",
+	} {
+		if !strings.Contains(nft, want) {
+			t.Fatalf("nftables missing %q in:\n%s", want, nft)
+		}
+	}
+	if strings.Contains(nft, "flush ruleset") {
+		t.Fatalf("nftables must never flush ruleset:\n%s", nft)
+	}
+}
+
+func TestRenderServerDecoyFileMode(t *testing.T) {
+	cfg := config.DefaultServerConfig(config.PresetFull)
+	cfg.Server.Domain = "decoy.example.com"
+	files, err := RenderServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if f.Path == DecoyIndexPath {
+			if f.Mode != 0o644 {
+				t.Fatalf("decoy/index.html mode = %o, want 0644", f.Mode)
+			}
+			if !strings.Contains(string(f.Content), "decoy.example.com") {
+				t.Fatalf("decoy/index.html missing domain: %s", string(f.Content))
+			}
+			return
+		}
+	}
+	t.Fatalf("missing %s", DecoyIndexPath)
 }

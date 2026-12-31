@@ -17,8 +17,10 @@ import (
 const (
 	NginxServerPath   = "nginx/nginx.conf"
 	XrayServerPath    = "xray/config.json"
+	RproxySServerPath = "rproxys/config.json"
 	UnboundServerPath = "unbound/unbound.conf"
 	NftServerPath     = "nftables/trew.nft"
+	DecoyIndexPath    = "decoy/index.html"
 
 	internalDoHAddr     = "127.0.0.1:8053"
 	internalHTTPSPort   = 10443
@@ -53,7 +55,7 @@ func RenderServer(cfg *config.Config) ([]FileSpec, error) {
 	return RenderServerWithOptions(cfg, ServerOptions{})
 }
 
-// RenderServerWithOptions compiles a validated Server config into standalone Nginx, Xray, Unbound, and nftables files.
+// RenderServerWithOptions compiles a validated Server config into standalone Nginx, Xray, RproxyS, Unbound, decoy, and nftables files.
 func RenderServerWithOptions(cfg *config.Config, opts ServerOptions) ([]FileSpec, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -77,6 +79,14 @@ func RenderServerWithOptions(cfg *config.Config, opts ServerOptions) ([]FileSpec
 	if s.Preset == config.PresetFull || len(routes) > 0 || hasSharedReality(realityInbounds) || hasNginxL4(s.L4Relays) {
 		nginxConf := buildServerNginx(s, routes, realityInbounds, opts.StreamModulePath, enableHTTP3)
 		files = append(files, FileSpec{Path: NginxServerPath, Content: []byte(nginxConf), Mode: 0o644})
+		files = append(files, FileSpec{Path: DecoyIndexPath, Content: []byte(buildDecoyHTML(s)), Mode: 0o644})
+	}
+	if s.RproxyS.Enabled {
+		rproxyJSON, err := buildServerRproxyS(s)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, FileSpec{Path: RproxySServerPath, Content: rproxyJSON, Mode: 0o600})
 	}
 	if s.Unbound.Enabled {
 		files = append(files, FileSpec{Path: UnboundServerPath, Content: []byte(buildUnbound(s.Unbound)), Mode: 0o644})
@@ -471,8 +481,170 @@ func buildServerNft(s *config.ServerConfig, routes []httpRoute, reality []config
 	if len(udpPorts) > 0 {
 		b.WriteString(fmt.Sprintf("        udp dport { %s } accept\n", joinPorts(udpPorts)))
 	}
-	b.WriteString("    }\n}\n")
+	b.WriteString("    }\n")
+
+	var nftRelays []config.L4Relay
+	for _, r := range s.L4Relays {
+		if r.Enabled && r.Engine == "nftables" {
+			nftRelays = append(nftRelays, r)
+		}
+	}
+	if len(nftRelays) > 0 {
+		b.WriteString("    chain prerouting {\n        type nat hook prerouting priority dstnat; policy accept;\n")
+		for _, r := range nftRelays {
+			netLower := strings.ToLower(r.Network)
+			target := net.JoinHostPort(r.TargetHost, strconv.Itoa(r.TargetPort))
+			if strings.Contains(netLower, "tcp") {
+				b.WriteString(fmt.Sprintf("        tcp dport %d dnat to %s\n", r.ListenPort, target))
+			}
+			if strings.Contains(netLower, "udp") {
+				b.WriteString(fmt.Sprintf("        udp dport %d dnat to %s\n", r.ListenPort, target))
+			}
+		}
+		b.WriteString("    }\n")
+		b.WriteString("    chain postrouting {\n        type nat hook postrouting priority srcnat; policy accept;\n")
+		for _, r := range nftRelays {
+			netLower := strings.ToLower(r.Network)
+			if strings.Contains(netLower, "tcp") {
+				b.WriteString(fmt.Sprintf("        ip daddr %s tcp dport %d masquerade\n", r.TargetHost, r.TargetPort))
+			}
+			if strings.Contains(netLower, "udp") {
+				b.WriteString(fmt.Sprintf("        ip daddr %s udp dport %d masquerade\n", r.TargetHost, r.TargetPort))
+			}
+		}
+		b.WriteString("    }\n")
+	}
+	b.WriteString("}\n")
 	return b.String()
+}
+
+func buildServerRproxyS(s *config.ServerConfig) ([]byte, error) {
+	rp := s.RproxyS
+	certPath := "/var/lib/trew/certs/cert.pem"
+	keyPath := "/var/lib/trew/certs/key.pem"
+	if s.Cert.CertPath != "" {
+		certPath = s.Cert.CertPath
+	}
+	if s.Cert.KeyPath != "" {
+		keyPath = s.Cert.KeyPath
+	}
+
+	streamSettings := map[string]any{
+		"network":  "tcp",
+		"security": "none",
+		"sockopt": map[string]any{
+			"tcpUserTimeout": 15000,
+		},
+	}
+	if rp.TLS {
+		streamSettings["security"] = "tls"
+		streamSettings["tlsSettings"] = map[string]any{
+			"certificates": []map[string]any{
+				{
+					"certificateFile": certPath,
+					"keyFile":         keyPath,
+				},
+			},
+		}
+	}
+
+	ins := []map[string]any{
+		{
+			"tag":      "rproxys-tunnel",
+			"listen":   "0.0.0.0",
+			"port":     rp.TunnelPort,
+			"protocol": "vless",
+			"settings": map[string]any{
+				"clients":    []map[string]any{{"id": rp.UUID}},
+				"decryption": "none",
+			},
+			"streamSettings": streamSettings,
+		},
+	}
+
+	var mapTags []string
+	for i, m := range rp.Mappings {
+		tag := fmt.Sprintf("rproxys-map-%d", i)
+		mapTags = append(mapTags, tag)
+		network := strings.TrimSpace(m.Protocol)
+		if network == "" {
+			network = "tcp,udp"
+		}
+		ins = append(ins, map[string]any{
+			"tag":      tag,
+			"listen":   "0.0.0.0",
+			"port":     m.ExtPort,
+			"protocol": "dokodemo-door",
+			"settings": map[string]any{
+				"address": m.IntIP,
+				"port":    m.IntPort,
+				"network": network,
+			},
+		})
+	}
+
+	rules := []map[string]any{
+		{
+			"type":        "field",
+			"inboundTag":  []string{"rproxys-tunnel"},
+			"domain":      []string{"full:rproxy.trew.internal"},
+			"outboundTag": "portal",
+		},
+	}
+	if len(mapTags) > 0 {
+		rules = append(rules, map[string]any{
+			"type":        "field",
+			"inboundTag":  mapTags,
+			"outboundTag": "portal",
+		})
+	}
+
+	doc := map[string]any{
+		"log": map[string]any{"access": "none", "loglevel": "warning"},
+		"reverse": map[string]any{
+			"portals": []map[string]any{
+				{"tag": "portal", "domain": "rproxy.trew.internal"},
+			},
+		},
+		"inbounds": ins,
+		"outbounds": []map[string]any{
+			{"tag": "direct", "protocol": "freedom"},
+			{"tag": "blocked", "protocol": "blackhole"},
+		},
+		"routing": map[string]any{
+			"rules": rules,
+		},
+	}
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
+func buildDecoyHTML(s *config.ServerConfig) string {
+	title := strings.TrimSpace(s.Domain)
+	if title == "" {
+		title = "Service"
+	}
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>%s</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 40rem; margin: 12vh auto; padding: 0 1.25rem; color: #222; line-height: 1.6; }
+    h1 { font-size: 1.5rem; font-weight: 600; margin-bottom: 0.5rem; }
+    p { color: #555; }
+  </style>
+</head>
+<body>
+  <h1>%s</h1>
+  <p>Service online.</p>
+</body>
+</html>
+`, title, title)
 }
 
 func hasSharedReality(reality []config.Inbound) bool {

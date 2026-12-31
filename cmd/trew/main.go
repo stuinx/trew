@@ -8,13 +8,12 @@ import (
 	"io"
 	"os"
 	"runtime"
-	"strings"
 
 	"github.com/stuinx/trew/internal/config"
-	"github.com/stuinx/trew/internal/protocol"
+	"github.com/stuinx/trew/internal/core"
+	"github.com/stuinx/trew/internal/doh"
+	"github.com/stuinx/trew/internal/sys"
 )
-
-const defaultConfigPath = "/etc/trew/config.json"
 
 var version = "v0.1.0-dev"
 
@@ -38,11 +37,23 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "trew %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 		return nil
 	case "init":
-		return cmdInit(args[1:], stdout, stderr)
+		return core.RunInit(args[1:], stdout, stderr)
 	case "validate":
 		return cmdValidate(args[1:], stdout, stderr)
+	case "preflight":
+		return cmdPreflight(args[1:], stdout, stderr)
+	case "status":
+		return cmdStatus(args[1:], stdout, stderr)
+	case "apply":
+		return cmdApply(args[1:], stdout, stderr)
+	case "rollback":
+		return cmdRollback(args[1:], stdout, stderr)
+	case "server":
+		return core.RunServer(args[1:], stdout, stderr)
 	case "node":
-		return cmdNode(args[1:], stdin, stdout, stderr)
+		return core.RunNode(args[1:], stdin, stdout, stderr)
+	case "_doh":
+		return cmdDoH(args[1:], stderr)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return nil
@@ -58,50 +69,31 @@ func printUsage(w io.Writer) {
 Commands:
   init       Initialize default config.json (--role server|client [--preset full|landing|relay])
   validate   Validate config.json
+  preflight  Inspect OS, init system, container, and Nginx capabilities [--json]
+  status     Show config, active release, services, and TLS certificate status
+  apply      Render, validate offline, and atomically activate Server configuration
+  rollback   Restore last applied config.json.prev and re-activate
+  server     Manage Server nodes (node list|add|enable|disable|del|export) and certs (cert inspect|import|self-signed)
   node       Parse or rewrite share links (parse [--batch] [URI] | relay-link --via HOST:PORT [URI])
   version    Print version and platform
   help       Show this help`)
 }
 
-func cmdInit(args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+func newFS(name string, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	role := fs.String("role", config.RoleServer, "role: server or client")
-	preset := fs.String("preset", config.PresetFull, "server preset: full, landing, or relay")
-	domain := fs.String("domain", "", "public domain for server full preset")
-	path := fs.String("config", defaultConfigPath, "path to config.json")
-	force := fs.Bool("force", false, "overwrite existing config.json")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if !*force {
-		if _, err := os.Stat(*path); err == nil {
-			return fmt.Errorf("%s already exists (use --force to overwrite)", *path)
-		}
-	}
-	var cfg *config.Config
-	switch strings.ToLower(strings.TrimSpace(*role)) {
-	case config.RoleServer:
-		cfg = config.DefaultServerConfig(strings.ToLower(strings.TrimSpace(*preset)))
-		if d := strings.TrimSpace(*domain); d != "" {
-			cfg.Server.Domain = d
-		}
-	case config.RoleClient:
-		cfg = config.DefaultClientConfig()
-	default:
-		return errors.New("init requires --role server or --role client")
-	}
-	if err := config.Save(*path, cfg); err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "initialized %s config at %s\n", cfg.Role, *path)
-	return nil
+	return fs
+}
+
+func writeJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
 }
 
 func cmdValidate(args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	path := fs.String("config", defaultConfigPath, "path to config.json")
+	fs := newFS("validate", stderr)
+	path := fs.String("config", core.DefaultConfigPath, "path to config.json")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -113,67 +105,72 @@ func cmdValidate(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func cmdNode(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	if len(args) == 0 {
-		return errors.New("usage: trew node parse|relay-link [flags]")
+func cmdPreflight(args []string, stdout, stderr io.Writer) error {
+	fs := newFS("preflight", stderr)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	enc := json.NewEncoder(stdout)
-	enc.SetIndent("", "  ")
-	switch args[0] {
-	case "parse":
-		fs := flag.NewFlagSet("node parse", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		batch := fs.Bool("batch", false, "parse multiple URIs from stdin")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if *batch {
-			data, err := io.ReadAll(stdin)
-			if err != nil {
-				return err
-			}
-			return enc.Encode(protocol.ParseBatch(string(data)))
-		}
-		if fs.NArg() != 1 {
-			return errors.New("expected a single URI argument (or use --batch)")
-		}
-		n, warns, err := protocol.ParseURI(fs.Arg(0))
-		if err != nil {
-			return err
-		}
-		return enc.Encode(struct {
-			Node     *protocol.Node `json:"node"`
-			Warnings []string       `json:"warnings,omitempty"`
-		}{Node: n, Warnings: warns})
-
-	case "relay-link":
-		fs := flag.NewFlagSet("node relay-link", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		via := fs.String("via", "", "relay dial address (host:port)")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if *via == "" {
-			return errors.New("relay-link requires --via host:port")
-		}
-		var raw string
-		if fs.NArg() == 1 {
-			raw = fs.Arg(0)
-		} else {
-			data, err := io.ReadAll(stdin)
-			if err != nil {
-				return err
-			}
-			raw = string(data)
-		}
-		out, err := protocol.RewriteRelay(raw, *via)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintln(stdout, out)
-		return nil
-
-	default:
-		return fmt.Errorf("unknown node subcommand %q (expected parse|relay-link)", args[0])
+	rep, err := core.Preflight(nil)
+	if err != nil {
+		return err
 	}
+	if *asJSON {
+		return writeJSON(stdout, rep)
+	}
+	fmt.Fprintf(stdout, "os=%s version=%s kernel=%s arch=%s init=%s lxc=%v http3=%v stream_module=%s\n",
+		rep.OS, rep.Version, rep.Kernel, rep.Arch, rep.InitSystem, rep.IsLXC, rep.NginxHTTP3, rep.StreamModulePath)
+	return nil
+}
+
+func cmdStatus(args []string, stdout, stderr io.Writer) error {
+	fs := newFS("status", stderr)
+	cfgPath := fs.String("config", core.DefaultConfigPath, "path to config.json")
+	outDir := fs.String("out", sys.DefaultOutDir, "runtime output directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rep, err := core.Status(*cfgPath, *outDir, nil)
+	if err != nil {
+		return err
+	}
+	return writeJSON(stdout, rep)
+}
+
+func cmdApply(args []string, stdout, stderr io.Writer) error {
+	fs := newFS("apply", stderr)
+	cfgPath := fs.String("config", core.DefaultConfigPath, "path to config.json")
+	outDir := fs.String("out", sys.DefaultOutDir, "runtime output directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := core.Apply(*cfgPath, *outDir, nil); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "applied %s -> %s\n", *cfgPath, *outDir)
+	return nil
+}
+
+func cmdRollback(args []string, stdout, stderr io.Writer) error {
+	fs := newFS("rollback", stderr)
+	cfgPath := fs.String("config", core.DefaultConfigPath, "path to config.json")
+	outDir := fs.String("out", sys.DefaultOutDir, "runtime output directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := core.Rollback(*cfgPath, *outDir, nil); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "rolled back %s -> %s\n", *cfgPath, *outDir)
+	return nil
+}
+
+func cmdDoH(args []string, stderr io.Writer) error {
+	fs := newFS("_doh", stderr)
+	listen := fs.String("listen", doh.DefaultListenAddr, "listen address")
+	upstream := fs.String("upstream", doh.DefaultUpstream, "upstream DNS address")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return doh.ListenAndServe(*listen, *upstream)
 }
