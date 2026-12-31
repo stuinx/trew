@@ -68,6 +68,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	role := fs.String("role", config.RoleServer, "role: server or client")
 	preset := fs.String("preset", config.PresetFull, "server preset: full, landing, or relay")
+	domain := fs.String("domain", "", "public domain for server full preset")
 	path := fs.String("config", defaultConfigPath, "path to config.json")
 	force := fs.Bool("force", false, "overwrite existing config.json")
 	if err := fs.Parse(args); err != nil {
@@ -82,6 +83,9 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 	switch strings.ToLower(strings.TrimSpace(*role)) {
 	case config.RoleServer:
 		cfg = config.DefaultServerConfig(strings.ToLower(strings.TrimSpace(*preset)))
+		if d := strings.TrimSpace(*domain); d != "" {
+			cfg.Server.Domain = d
+		}
 	case config.RoleClient:
 		cfg = config.DefaultClientConfig()
 	default:

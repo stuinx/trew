@@ -40,6 +40,9 @@ func (s *ServerConfig) validate() error {
 		return fmt.Errorf("invalid server preset %q", s.Preset)
 	}
 	if s.Preset == PresetFull {
+		if strings.TrimSpace(s.Domain) == "" {
+			return errors.New("server domain is required when preset=full")
+		}
 		if err := checkPort("server listen_port", s.ListenPort); err != nil {
 			return err
 		}
@@ -57,8 +60,26 @@ func (s *ServerConfig) validate() error {
 		}
 	}
 
+	tcpUsed := map[int]string{}
+	udpUsed := map[int]string{}
+	claim := func(table map[int]string, port int, owner string, proto string) error {
+		if prev, exists := table[port]; exists {
+			return fmt.Errorf("%s port %d conflicts between %s and %s", proto, port, prev, owner)
+		}
+		table[port] = owner
+		return nil
+	}
+	if s.Preset == PresetFull && s.ListenPort > 0 {
+		tcpUsed[s.ListenPort] = "server-https"
+		udpUsed[s.ListenPort] = "server-https"
+	}
+
 	seenID := map[string]bool{}
 	seenRoutes := map[string]string{}
+	httpPorts := map[int]bool{}
+	if s.Preset == PresetFull && s.ListenPort > 0 {
+		httpPorts[s.ListenPort] = true
+	}
 	for _, in := range s.Inbounds {
 		if in.ID == "" {
 			return errors.New("server inbound id is required")
@@ -95,10 +116,25 @@ func (s *ServerConfig) validate() error {
 				return fmt.Errorf("inbound %q HTTP route %s conflicts with %q", in.ID, key, prev)
 			}
 			seenRoutes[key] = in.ID
+			if !httpPorts[port] {
+				if err := claim(tcpUsed, port, "http:"+in.ID, "tcp"); err != nil {
+					return err
+				}
+				if err := claim(udpUsed, port, "http:"+in.ID, "udp"); err != nil {
+					return err
+				}
+				httpPorts[port] = true
+			}
 		case InboundVLESSReality:
+			if strings.TrimSpace(in.PrivateKey) == "" {
+				return fmt.Errorf("inbound %q requires private_key", in.ID)
+			}
 			if !in.ShareMainPort {
 				if err := checkPort("reality listen_port", in.ListenPort); err != nil {
 					return fmt.Errorf("inbound %q: %w", in.ID, err)
+				}
+				if err := claim(tcpUsed, in.ListenPort, "reality:"+in.ID, "tcp"); err != nil {
+					return err
 				}
 			}
 			if strings.TrimSpace(in.RealityTarget) == "" {
@@ -106,6 +142,45 @@ func (s *ServerConfig) validate() error {
 			}
 		default:
 			return fmt.Errorf("inbound %q has unsupported protocol %q", in.ID, in.Protocol)
+		}
+	}
+
+	for _, r := range s.L4Relays {
+		if !r.Enabled {
+			continue
+		}
+		if err := checkPort("l4_relay listen_port", r.ListenPort); err != nil {
+			return fmt.Errorf("l4_relay %q: %w", r.ID, err)
+		}
+		netLower := strings.ToLower(r.Network)
+		if strings.Contains(netLower, "tcp") {
+			if err := claim(tcpUsed, r.ListenPort, "relay:"+r.ID, "tcp"); err != nil {
+				return err
+			}
+		}
+		if strings.Contains(netLower, "udp") {
+			if err := claim(udpUsed, r.ListenPort, "relay:"+r.ID, "udp"); err != nil {
+				return err
+			}
+		}
+	}
+
+	if s.RproxyS.Enabled && s.RproxyS.TunnelPort > 0 {
+		if err := claim(tcpUsed, s.RproxyS.TunnelPort, "rproxys-tunnel", "tcp"); err != nil {
+			return err
+		}
+		for _, m := range s.RproxyS.Mappings {
+			netLower := strings.ToLower(m.Protocol)
+			if strings.Contains(netLower, "tcp") {
+				if err := claim(tcpUsed, m.ExtPort, "rproxys-mapping", "tcp"); err != nil {
+					return err
+				}
+			}
+			if strings.Contains(netLower, "udp") {
+				if err := claim(udpUsed, m.ExtPort, "rproxys-mapping", "udp"); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -167,7 +242,9 @@ func Load(path string) (*Config, error) {
 	return &cfg, nil
 }
 
-// Save validates and writes cfg atomically with mode 0600, keeping one backup slot at path+".prev".
+// Save validates and writes cfg atomically with mode 0600.
+// It does not overwrite path+".prev"; callers record applied rollback snapshots
+// explicitly via SaveAppliedSnapshot after activation succeeds.
 func Save(path string, cfg *Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -181,10 +258,24 @@ func Save(path string, cfg *Config) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if prev, err := os.ReadFile(path); err == nil {
-		_ = writeAtomic(path+".prev", prev, 0o600)
-	}
 	return writeAtomic(path, data, 0o600)
+}
+
+// SaveAppliedSnapshot validates and persists the last known-good active config at path+".prev".
+func SaveAppliedSnapshot(path string, cfg *Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return writeAtomic(path+".prev", data, 0o600)
 }
 
 func writeAtomic(path string, data []byte, mode os.FileMode) error {

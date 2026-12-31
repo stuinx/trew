@@ -44,6 +44,8 @@ type Node struct {
 	SNI           string `json:"sni,omitempty"`
 	HostHeader    string `json:"host_header,omitempty"`
 	Path          string `json:"path,omitempty"`
+	Mode          string `json:"mode,omitempty"`
+	Extra         string `json:"extra,omitempty"`
 	ServiceName   string `json:"service_name,omitempty"`
 	Fingerprint   string `json:"fingerprint,omitempty"`
 	PublicKey     string `json:"public_key,omitempty"`
@@ -71,6 +73,8 @@ func (n *Node) Normalize() {
 	n.SNI = strings.TrimSpace(n.SNI)
 	n.HostHeader = strings.TrimSpace(n.HostHeader)
 	n.Path = strings.TrimSpace(n.Path)
+	n.Mode = strings.TrimSpace(n.Mode)
+	n.Extra = strings.TrimSpace(n.Extra)
 	n.ServiceName = strings.TrimSpace(n.ServiceName)
 	n.Flow = strings.TrimSpace(n.Flow)
 	n.Fingerprint = strings.TrimSpace(n.Fingerprint)

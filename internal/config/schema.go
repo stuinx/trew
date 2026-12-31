@@ -2,7 +2,9 @@
 package config
 
 import (
+	"crypto/ecdh"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 
@@ -228,6 +230,7 @@ func DefaultServerConfig(preset string) *Config {
 	}
 	switch preset {
 	case PresetFull:
+		s.Domain = "example.com"
 		s.Inbounds = []Inbound{{
 			ID:       "main",
 			Enabled:  true,
@@ -237,6 +240,10 @@ func DefaultServerConfig(preset string) *Config {
 		}}
 	case PresetLanding:
 		s.Cert.Mode = ""
+		priv, pub, err := GenerateRealityKeyPair()
+		if err != nil {
+			panic(fmt.Sprintf("generate reality key pair: %v", err))
+		}
 		s.Inbounds = []Inbound{{
 			ID:            "main",
 			Enabled:       true,
@@ -245,6 +252,8 @@ func DefaultServerConfig(preset string) *Config {
 			ListenPort:    443,
 			PublicPort:    443,
 			RealityTarget: "www.microsoft.com:443",
+			PrivateKey:    priv,
+			PublicKey:     pub,
 			ShortID:       randomHex(4),
 		}}
 	case PresetRelay:
@@ -327,4 +336,15 @@ func randomHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// GenerateRealityKeyPair generates a raw-base64url X25519 key pair for REALITY.
+func GenerateRealityKeyPair() (priv, pub string, err error) {
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(key.Bytes()),
+		base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()),
+		nil
 }

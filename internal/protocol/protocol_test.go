@@ -65,7 +65,7 @@ func TestParseVMessAndBatch(t *testing.T) {
 }
 
 func TestRewriteRelayPreservesTLSAndReality(t *testing.T) {
-	xhttpURI := "vless://11111111-1111-4111-8111-111111111111@landing.example.com:443?type=xhttp&security=tls&path=%2Fmain#edge"
+	xhttpURI := "vless://11111111-1111-4111-8111-111111111111@landing.example.com:443?type=xhttp&security=tls&path=%2Fmain&mode=stream-up&extra=%7B%7D#edge"
 	rewritten, err := RewriteRelay(xhttpURI, "relay.example.com:55533")
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +74,7 @@ func TestRewriteRelayPreservesTLSAndReality(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n.Host != "relay.example.com" || n.Port != 55533 || n.SNI != "landing.example.com" || n.HostHeader != "landing.example.com" || n.Path != "/main" {
+	if n.Host != "relay.example.com" || n.Port != 55533 || n.SNI != "landing.example.com" || n.HostHeader != "landing.example.com" || n.Path != "/main" || n.Mode != "stream-up" || n.Extra != "{}" {
 		t.Fatalf("unexpected rewritten xhttp node: %+v", n)
 	}
 
@@ -89,5 +89,34 @@ func TestRewriteRelayPreservesTLSAndReality(t *testing.T) {
 	}
 	if nr.Host != "relay.example.com" || nr.Port != 55534 || nr.SNI != "www.microsoft.com" || nr.PublicKey != "PK123" || nr.ShortID != "01" {
 		t.Fatalf("unexpected rewritten reality node: %+v", nr)
+	}
+}
+
+func TestBatchUnicodeIDsAndRedactedParseError(t *testing.T) {
+	batch := ParseBatch(strings.Join([]string{
+		"socks5://127.0.0.1:1080#香港",
+		"socks5://127.0.0.1:1081#香港01",
+		"socks5://127.0.0.1:1082#日本01",
+	}, "\n"))
+	if len(batch.Errors) != 0 || len(batch.Nodes) != 3 {
+		t.Fatalf("unexpected batch: nodes=%d errors=%v", len(batch.Nodes), batch.Errors)
+	}
+	seen := map[string]bool{}
+	for _, n := range batch.Nodes {
+		if n.ID == "" {
+			t.Fatalf("node got empty ID: %+v", n)
+		}
+		if seen[n.ID] {
+			t.Fatalf("duplicate node ID %q", n.ID)
+		}
+		seen[n.ID] = true
+	}
+
+	_, _, err := ParseURI("vless://secret-uuid-9999@bad host:443?type=tcp#demo")
+	if err == nil {
+		t.Fatal("expected parse error for malformed host")
+	}
+	if strings.Contains(err.Error(), "secret-uuid-9999") {
+		t.Fatalf("parse error leaked credential: %v", err)
 	}
 }

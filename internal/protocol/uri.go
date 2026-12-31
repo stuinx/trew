@@ -56,6 +56,7 @@ func ParseURI(raw string) (*Node, []string, error) {
 // ParseBatch parses one URI per non-empty, non-comment line.
 func ParseBatch(text string) BatchResult {
 	var res BatchResult
+	usedIDs := map[string]bool{}
 	for i, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -67,12 +68,17 @@ func ParseBatch(text string) BatchResult {
 			continue
 		}
 		if n.ID == "" {
-			if n.Remark != "" {
-				n.ID = slugID(n.Remark)
-			} else {
-				n.ID = fmt.Sprintf("node-%d", len(res.Nodes)+1)
+			base := slugID(n.Remark)
+			if base == "" {
+				base = fmt.Sprintf("node-%d", len(res.Nodes)+1)
 			}
+			id := base
+			for suffix := 2; usedIDs[id]; suffix++ {
+				id = fmt.Sprintf("%s-%d", base, suffix)
+			}
+			n.ID = id
 		}
+		usedIDs[n.ID] = true
 		res.Nodes = append(res.Nodes, *n)
 		for _, w := range warns {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("line %d: %s", i+1, w))
@@ -109,6 +115,12 @@ func ExportURI(n *Node) (string, error) {
 		}
 		if cp.Path != "" {
 			q.Set("path", cp.Path)
+		}
+		if cp.Mode != "" {
+			q.Set("mode", cp.Mode)
+		}
+		if cp.Extra != "" {
+			q.Set("extra", cp.Extra)
 		}
 		if cp.ServiceName != "" {
 			q.Set("serviceName", cp.ServiceName)
@@ -171,6 +183,12 @@ func ExportURI(n *Node) (string, error) {
 		}
 		if cp.Path != "" {
 			q.Set("path", cp.Path)
+		}
+		if cp.Mode != "" {
+			q.Set("mode", cp.Mode)
+		}
+		if cp.Extra != "" {
+			q.Set("extra", cp.Extra)
 		}
 		if cp.ServiceName != "" {
 			q.Set("serviceName", cp.ServiceName)
@@ -252,7 +270,7 @@ func RewriteRelay(rawURI, dialAddr string) (string, error) {
 func parseVLESS(raw string) (*Node, []string, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, redactedParseErr(ProtocolVLESS, err)
 	}
 	port, err := parsePort(u.Port())
 	if err != nil {
@@ -271,6 +289,8 @@ func parseVLESS(raw string) (*Node, []string, error) {
 		SNI:           q.Get("sni"),
 		HostHeader:    q.Get("host"),
 		Path:          q.Get("path"),
+		Mode:          q.Get("mode"),
+		Extra:         q.Get("extra"),
 		ServiceName:   q.Get("serviceName"),
 		Fingerprint:   q.Get("fp"),
 		PublicKey:     q.Get("pbk"),
@@ -283,7 +303,7 @@ func parseVLESS(raw string) (*Node, []string, error) {
 func parseTrojan(raw string) (*Node, []string, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, redactedParseErr(ProtocolTrojan, err)
 	}
 	port, err := parsePort(u.Port())
 	if err != nil {
@@ -411,7 +431,7 @@ func parseShadowsocks(raw string) (*Node, []string, error) {
 func parseSOCKS5(raw string) (*Node, []string, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, redactedParseErr(ProtocolSOCKS5, err)
 	}
 	port, err := parsePort(u.Port())
 	if err != nil {
@@ -426,6 +446,14 @@ func parseSOCKS5(raw string) (*Node, []string, error) {
 		Password: pass,
 		Remark:   u.Fragment,
 	}, nil, nil
+}
+
+func redactedParseErr(scheme string, err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return fmt.Errorf("invalid %s URI: %v", scheme, urlErr.Err)
+	}
+	return fmt.Errorf("invalid %s URI", scheme)
 }
 
 func parsePort(s string) (int, error) {

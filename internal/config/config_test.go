@@ -53,18 +53,57 @@ func TestAtomicSaveAndPrevSlot(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 mode, got %o", info.Mode().Perm())
 	}
+	if err := SaveAppliedSnapshot(path, c1); err != nil {
+		t.Fatal(err)
+	}
 
 	c2 := DefaultServerConfig(PresetFull)
 	c2.Server.Domain = "second.example.com"
 	if err := Save(path, c2); err != nil {
 		t.Fatal(err)
 	}
+	c3 := DefaultServerConfig(PresetFull)
+	c3.Server.Domain = "third.example.com"
+	if err := Save(path, c3); err != nil {
+		t.Fatal(err)
+	}
 	loaded, err := Load(path)
-	if err != nil || loaded.Server.Domain != "second.example.com" {
+	if err != nil || loaded.Server.Domain != "third.example.com" {
 		t.Fatalf("unexpected current config: %+v, err=%v", loaded, err)
 	}
 	prev, err := Load(path + ".prev")
 	if err != nil || prev.Server.Domain != "first.example.com" {
-		t.Fatalf("unexpected prev config: %+v, err=%v", prev, err)
+		t.Fatalf("Save should not overwrite applied .prev snapshot: %+v, err=%v", prev, err)
+	}
+}
+
+func TestValidationDomainRealityAndPortConflicts(t *testing.T) {
+	full := DefaultServerConfig(PresetFull)
+	full.Server.Domain = ""
+	if err := full.Validate(); err == nil {
+		t.Fatal("expected empty full server domain to fail")
+	}
+
+	landing := DefaultServerConfig(PresetLanding)
+	if landing.Server.Inbounds[0].PrivateKey == "" || landing.Server.Inbounds[0].PublicKey == "" {
+		t.Fatal("expected landing preset to generate X25519 key pair")
+	}
+	landing.Server.Inbounds[0].PrivateKey = ""
+	if err := landing.Validate(); err == nil {
+		t.Fatal("expected empty reality private_key to fail")
+	}
+
+	conflict := DefaultServerConfig(PresetFull)
+	conflict.Server.L4Relays = []L4Relay{{
+		ID:         "bad-relay",
+		Enabled:    true,
+		Engine:     "nginx",
+		Network:    "tcp",
+		ListenPort: 443,
+		TargetHost: "192.0.2.1",
+		TargetPort: 443,
+	}}
+	if err := conflict.Validate(); err == nil {
+		t.Fatal("expected L4 relay port 443 conflict with server HTTPS")
 	}
 }

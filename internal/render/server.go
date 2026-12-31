@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	NginxServerPath   = "nginx/trew.conf"
+	NginxServerPath   = "nginx/nginx.conf"
 	XrayServerPath    = "xray/config.json"
 	UnboundServerPath = "unbound/unbound.conf"
 	NftServerPath     = "nftables/trew.nft"
@@ -25,6 +25,12 @@ const (
 	internalRealityPort = 10444
 	baseHTTPBackendPort = 10080
 )
+
+// ServerOptions controls platform-specific rendering details.
+type ServerOptions struct {
+	StreamModulePath string
+	EnableHTTP3      *bool
+}
 
 // FileSpec represents a rendered artifact relative to the runtime staging root.
 type FileSpec struct {
@@ -42,8 +48,13 @@ type httpRoute struct {
 	Backend int
 }
 
-// RenderServer compiles a validated Server config into Nginx, Xray, Unbound, and nftables files.
+// RenderServer compiles a validated Server config with default options (HTTP/3 enabled).
 func RenderServer(cfg *config.Config) ([]FileSpec, error) {
+	return RenderServerWithOptions(cfg, ServerOptions{})
+}
+
+// RenderServerWithOptions compiles a validated Server config into standalone Nginx, Xray, Unbound, and nftables files.
+func RenderServerWithOptions(cfg *config.Config, opts ServerOptions) ([]FileSpec, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -51,6 +62,10 @@ func RenderServer(cfg *config.Config) ([]FileSpec, error) {
 		return nil, errors.New("RenderServer requires role=server")
 	}
 	s := cfg.Server
+	enableHTTP3 := true
+	if opts.EnableHTTP3 != nil {
+		enableHTTP3 = *opts.EnableHTTP3
+	}
 
 	routes, realityInbounds, xrayJSON, err := buildServerXray(s)
 	if err != nil {
@@ -60,13 +75,13 @@ func RenderServer(cfg *config.Config) ([]FileSpec, error) {
 	files = append(files, FileSpec{Path: XrayServerPath, Content: xrayJSON, Mode: 0o600})
 
 	if s.Preset == config.PresetFull || len(routes) > 0 || hasSharedReality(realityInbounds) || hasNginxL4(s.L4Relays) {
-		nginxConf := buildServerNginx(s, routes, realityInbounds)
+		nginxConf := buildServerNginx(s, routes, realityInbounds, opts.StreamModulePath, enableHTTP3)
 		files = append(files, FileSpec{Path: NginxServerPath, Content: []byte(nginxConf), Mode: 0o644})
 	}
 	if s.Unbound.Enabled {
 		files = append(files, FileSpec{Path: UnboundServerPath, Content: []byte(buildUnbound(s.Unbound)), Mode: 0o644})
 	}
-	files = append(files, FileSpec{Path: NftServerPath, Content: []byte(buildServerNft(s, routes, realityInbounds)), Mode: 0o600})
+	files = append(files, FileSpec{Path: NftServerPath, Content: []byte(buildServerNft(s, routes, realityInbounds, enableHTTP3)), Mode: 0o600})
 	return files, nil
 }
 
@@ -144,11 +159,25 @@ func buildServerXray(s *config.ServerConfig) ([]httpRoute, []config.Inbound, []b
 			reality = append(reality, in)
 			listenAddr := "0.0.0.0"
 			listenPort := in.ListenPort
+			streamSettings := map[string]any{
+				"network":  "tcp",
+				"security": "reality",
+				"realitySettings": map[string]any{
+					"show":        false,
+					"dest":        in.RealityTarget,
+					"xver":        0,
+					"serverNames": []string{realityServerName(in.RealityTarget)},
+					"privateKey":  in.PrivateKey,
+					"shortIds":    []string{in.ShortID},
+				},
+			}
 			if in.ShareMainPort {
 				listenAddr = "127.0.0.1"
 				listenPort = internalRealityPort + len(reality) - 1
+				streamSettings["sockopt"] = map[string]any{
+					"acceptProxyProtocol": true,
+				}
 			}
-			sni := realityServerName(in.RealityTarget)
 			ins = append(ins, map[string]any{
 				"tag":      in.ID,
 				"listen":   listenAddr,
@@ -158,18 +187,7 @@ func buildServerXray(s *config.ServerConfig) ([]httpRoute, []config.Inbound, []b
 					"clients":    []map[string]any{{"id": in.UUID, "flow": "xtls-rprx-vision"}},
 					"decryption": "none",
 				},
-				"streamSettings": map[string]any{
-					"network":  "tcp",
-					"security": "reality",
-					"realitySettings": map[string]any{
-						"show":        false,
-						"dest":        in.RealityTarget,
-						"xver":        0,
-						"serverNames": []string{sni},
-						"privateKey":  in.PrivateKey,
-						"shortIds":    []string{in.ShortID},
-					},
-				},
+				"streamSettings": streamSettings,
 			})
 		}
 	}
@@ -210,9 +228,23 @@ func buildServerXray(s *config.ServerConfig) ([]httpRoute, []config.Inbound, []b
 	return routes, reality, append(data, '\n'), nil
 }
 
-func buildServerNginx(s *config.ServerConfig, routes []httpRoute, reality []config.Inbound) string {
+func buildServerNginx(s *config.ServerConfig, routes []httpRoute, reality []config.Inbound, streamModule string, enableHTTP3 bool) string {
 	var b strings.Builder
 	sharedReality := hasSharedReality(reality)
+	needStream := sharedReality || hasNginxL4(s.L4Relays)
+
+	if needStream && strings.TrimSpace(streamModule) != "" {
+		b.WriteString(fmt.Sprintf("load_module %s;\n", strings.TrimSpace(streamModule)))
+	}
+	b.WriteString(`worker_processes auto;
+pid /run/trew-nginx.pid;
+error_log /var/log/trew-nginx-error.log warn;
+
+events {
+    worker_connections 4096;
+}
+
+`)
 
 	// Group Pipeline A routes by (host, port)
 	type siteKey struct {
@@ -250,14 +282,21 @@ func buildServerNginx(s *config.ServerConfig, routes []httpRoute, reality []conf
 		return keys[i].host < keys[j].host
 	})
 
-	if sharedReality || hasNginxL4(s.L4Relays) {
+	if needStream {
 		b.WriteString("stream {\n")
 		if sharedReality {
+			seenSNI := map[string]bool{}
 			b.WriteString("    map $ssl_preread_server_name $trew_tls_backend {\n")
-			b.WriteString(fmt.Sprintf("        %s trew_https;\n", s.Domain))
+			for _, k := range keys {
+				if k.port == s.ListenPort && k.host != "" && !seenSNI[k.host] {
+					seenSNI[k.host] = true
+					b.WriteString(fmt.Sprintf("        %s trew_https;\n", k.host))
+				}
+			}
 			for i, in := range reality {
 				if in.ShareMainPort {
-					b.WriteString(fmt.Sprintf("        %s trew_reality_%d;\n", realityServerName(in.RealityTarget), i))
+					sni := realityServerName(in.RealityTarget)
+					b.WriteString(fmt.Sprintf("        %s trew_reality_%d;\n", sni, i))
 				}
 			}
 			b.WriteString("        default trew_https;\n")
@@ -299,6 +338,9 @@ func buildServerNginx(s *config.ServerConfig, routes []httpRoute, reality []conf
 		decoy = "/var/lib/trew/decoy"
 	}
 
+	seenTCPReuse := map[int]bool{}
+	seenUDPReuse := map[int]bool{}
+
 	for _, k := range keys {
 		rs := groups[k]
 		pubPort := k.port
@@ -308,18 +350,32 @@ func buildServerNginx(s *config.ServerConfig, routes []httpRoute, reality []conf
 			pubPort = rs[0].PubPort
 		}
 		b.WriteString("    server {\n")
-		if k == mainKey && sharedReality {
+		if sharedReality && k.port == s.ListenPort {
+			// All HTTP virtual hosts sharing the stream-muxed main port must listen on internal proxy_protocol port.
 			b.WriteString(fmt.Sprintf("        listen 127.0.0.1:%d ssl proxy_protocol;\n", internalHTTPSPort))
-			b.WriteString(fmt.Sprintf("        listen %d quic reuseport;\n", k.port))
 			b.WriteString("        set_real_ip_from 127.0.0.1;\n        real_ip_header proxy_protocol;\n")
 		} else {
-			b.WriteString(fmt.Sprintf("        listen %d ssl reuseport;\n", k.port))
-			b.WriteString(fmt.Sprintf("        listen %d quic reuseport;\n", k.port))
+			reuse := ""
+			if !seenTCPReuse[k.port] {
+				seenTCPReuse[k.port] = true
+				reuse = " reuseport"
+			}
+			b.WriteString(fmt.Sprintf("        listen %d ssl%s;\n", k.port, reuse))
+		}
+		if enableHTTP3 {
+			reuse := ""
+			if !seenUDPReuse[k.port] {
+				seenUDPReuse[k.port] = true
+				reuse = " reuseport"
+			}
+			b.WriteString(fmt.Sprintf("        listen %d quic%s;\n", k.port, reuse))
 		}
 		b.WriteString("        http2 on;\n")
 		b.WriteString(fmt.Sprintf("        server_name %s;\n", k.host))
 		b.WriteString(fmt.Sprintf("        ssl_certificate %s;\n        ssl_certificate_key %s;\n", certPath, keyPath))
-		b.WriteString(fmt.Sprintf("        add_header Alt-Svc 'h3=\":%d\"; ma=86400';\n", pubPort))
+		if enableHTTP3 {
+			b.WriteString(fmt.Sprintf("        add_header Alt-Svc 'h3=\":%d\"; ma=86400';\n", pubPort))
+		}
 		b.WriteString(fmt.Sprintf("        root %s;\n        index index.html;\n", decoy))
 
 		if k == mainKey && s.EnableDoH {
@@ -327,9 +383,9 @@ func buildServerNginx(s *config.ServerConfig, routes []httpRoute, reality []conf
 		}
 		for _, r := range rs {
 			if r.Inbound.Protocol == config.InboundVMessWS {
-				b.WriteString(fmt.Sprintf("\n        location %s {\n            if ($http_upgrade != \"websocket\") { return 404; }\n            proxy_pass http://127.0.0.1:%d;\n            proxy_http_version 1.1;\n            proxy_set_header Upgrade $http_upgrade;\n            proxy_set_header Connection \"upgrade\";\n            proxy_set_header Host $host;\n            proxy_buffering off;\n        }\n", r.Inbound.Path, r.Backend))
+				b.WriteString(fmt.Sprintf("\n        location %s {\n            if ($http_upgrade != \"websocket\") { return 404; }\n            proxy_pass http://127.0.0.1:%d;\n            proxy_http_version 1.1;\n            proxy_set_header Upgrade $http_upgrade;\n            proxy_set_header Connection \"upgrade\";\n            proxy_set_header Host $host;\n            proxy_buffering off;\n            proxy_request_buffering off;\n            proxy_read_timeout 600s;\n            proxy_send_timeout 600s;\n        }\n", r.Inbound.Path, r.Backend))
 			} else {
-				b.WriteString(fmt.Sprintf("\n        location %s {\n            proxy_pass http://127.0.0.1:%d;\n            proxy_http_version 1.1;\n            proxy_set_header Host $host;\n            proxy_buffering off;\n        }\n", r.Inbound.Path, r.Backend))
+				b.WriteString(fmt.Sprintf("\n        location %s {\n            proxy_pass http://127.0.0.1:%d;\n            proxy_http_version 1.1;\n            proxy_set_header Host $host;\n            client_max_body_size 0;\n            proxy_buffering off;\n            proxy_request_buffering off;\n            proxy_read_timeout 600s;\n            proxy_send_timeout 600s;\n        }\n", r.Inbound.Path, r.Backend))
 			}
 		}
 		b.WriteString("    }\n")
@@ -364,16 +420,20 @@ func buildUnbound(u config.UnboundConfig) string {
 	return b.String()
 }
 
-func buildServerNft(s *config.ServerConfig, routes []httpRoute, reality []config.Inbound) string {
+func buildServerNft(s *config.ServerConfig, routes []httpRoute, reality []config.Inbound, enableHTTP3 bool) string {
 	tcpPorts := map[int]bool{}
 	udpPorts := map[int]bool{}
 	if s.Preset == config.PresetFull && s.ListenPort > 0 {
 		tcpPorts[s.ListenPort] = true
-		udpPorts[s.ListenPort] = true
+		if enableHTTP3 {
+			udpPorts[s.ListenPort] = true
+		}
 	}
 	for _, r := range routes {
 		tcpPorts[r.Port] = true
-		udpPorts[r.Port] = true
+		if enableHTTP3 {
+			udpPorts[r.Port] = true
+		}
 	}
 	for _, in := range reality {
 		if !in.ShareMainPort && in.ListenPort > 0 {
