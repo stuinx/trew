@@ -1,0 +1,213 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Validate verifies structural invariants across Server or Client configuration.
+func (c *Config) Validate() error {
+	if c == nil {
+		return errors.New("config is nil")
+	}
+	if c.SchemaVersion != SchemaVersion {
+		return fmt.Errorf("unsupported schema_version %d (want %d)", c.SchemaVersion, SchemaVersion)
+	}
+	switch c.Role {
+	case RoleServer:
+		if c.Server == nil {
+			return errors.New("server config is required when role=server")
+		}
+		return c.Server.validate()
+	case RoleClient:
+		if c.Client == nil {
+			return errors.New("client config is required when role=client")
+		}
+		return c.Client.validate()
+	default:
+		return fmt.Errorf("invalid role %q (expected server or client)", c.Role)
+	}
+}
+
+func (s *ServerConfig) validate() error {
+	switch s.Preset {
+	case PresetFull, PresetLanding, PresetRelay:
+	default:
+		return fmt.Errorf("invalid server preset %q", s.Preset)
+	}
+	if s.Preset == PresetFull {
+		if err := checkPort("server listen_port", s.ListenPort); err != nil {
+			return err
+		}
+		pub := s.PublicPort
+		if pub == 0 {
+			pub = s.ListenPort
+		}
+		if err := checkPort("server public_port", pub); err != nil {
+			return err
+		}
+		switch s.Cert.Mode {
+		case CertHTTP01, CertCFDNS01, CertPEM, CertSelfSigned:
+		default:
+			return fmt.Errorf("invalid cert mode %q", s.Cert.Mode)
+		}
+	}
+
+	seenID := map[string]bool{}
+	seenRoutes := map[string]string{}
+	for _, in := range s.Inbounds {
+		if in.ID == "" {
+			return errors.New("server inbound id is required")
+		}
+		if seenID[in.ID] {
+			return fmt.Errorf("duplicate server inbound id %q", in.ID)
+		}
+		seenID[in.ID] = true
+		if !in.Enabled {
+			continue
+		}
+		if in.UUID == "" {
+			return fmt.Errorf("inbound %q requires uuid", in.ID)
+		}
+		switch in.Protocol {
+		case InboundVLESSXHTTP, InboundVMessWS:
+			p := strings.TrimSpace(in.Path)
+			if p == "" || !strings.HasPrefix(p, "/") {
+				return fmt.Errorf("inbound %q requires path starting with '/'", in.ID)
+			}
+			host := strings.ToLower(strings.TrimSpace(in.Host))
+			if host == "" {
+				host = strings.ToLower(strings.TrimSpace(s.Domain))
+			}
+			port := in.ListenPort
+			if port == 0 {
+				port = s.ListenPort
+			}
+			if s.EnableDoH && p == "/dq" && port == s.ListenPort && host == strings.ToLower(strings.TrimSpace(s.Domain)) {
+				return fmt.Errorf("inbound %q path /dq conflicts with built-in DoH endpoint", in.ID)
+			}
+			key := fmt.Sprintf("%s:%d:%s", host, port, p)
+			if prev, dup := seenRoutes[key]; dup {
+				return fmt.Errorf("inbound %q HTTP route %s conflicts with %q", in.ID, key, prev)
+			}
+			seenRoutes[key] = in.ID
+		case InboundVLESSReality:
+			if !in.ShareMainPort {
+				if err := checkPort("reality listen_port", in.ListenPort); err != nil {
+					return fmt.Errorf("inbound %q: %w", in.ID, err)
+				}
+			}
+			if strings.TrimSpace(in.RealityTarget) == "" {
+				return fmt.Errorf("inbound %q requires reality_target", in.ID)
+			}
+		default:
+			return fmt.Errorf("inbound %q has unsupported protocol %q", in.ID, in.Protocol)
+		}
+	}
+	return nil
+}
+
+func (c *ClientConfig) validate() error {
+	seenNodes := map[string]bool{}
+	for i := range c.Nodes {
+		n := &c.Nodes[i]
+		if err := n.Validate(); err != nil {
+			return fmt.Errorf("node[%d]: %w", i, err)
+		}
+		if n.ID != "" {
+			if seenNodes[n.ID] {
+				return fmt.Errorf("duplicate node id %q", n.ID)
+			}
+			seenNodes[n.ID] = true
+		}
+	}
+	for _, id := range c.MainPool {
+		if !seenNodes[id] {
+			return fmt.Errorf("main_pool references unknown node %q", id)
+		}
+	}
+	if len(c.DNS.CNUpstreams) == 0 {
+		return errors.New("dns.cn_upstreams must not be empty")
+	}
+	if len(c.DNS.GlobalDoH) == 0 {
+		return errors.New("dns.global_doh must not be empty")
+	}
+	if c.Web.Port != 0 {
+		if err := checkPort("web.port", c.Web.Port); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkPort(name string, p int) error {
+	if p < 1 || p > 65535 {
+		return fmt.Errorf("%s must be between 1 and 65535 (got %d)", name, p)
+	}
+	return nil
+}
+
+// Load reads and validates a JSON configuration file.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// Save validates and writes cfg atomically with mode 0600, keeping one backup slot at path+".prev".
+func Save(path string, cfg *Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if prev, err := os.ReadFile(path); err == nil {
+		_ = writeAtomic(path+".prev", prev, 0o600)
+	}
+	return writeAtomic(path, data, 0o600)
+}
+
+func writeAtomic(path string, data []byte, mode os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".trew-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
