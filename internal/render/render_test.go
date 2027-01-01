@@ -214,14 +214,32 @@ func TestRenderServerRproxySAndNftablesL4Relay(t *testing.T) {
 	if err := json.Unmarshal(rpSpec.Content, &rpDoc); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := rpDoc["reverse"]; !ok {
-		t.Fatalf("rproxys config missing reverse portal block: %s", string(rpSpec.Content))
+	if _, ok := rpDoc["reverse"]; ok {
+		t.Fatalf("rproxys config must not contain legacy top-level reverse block: %s", string(rpSpec.Content))
+	}
+	rpOuts := rpDoc["outbounds"].([]any)
+	for _, ob := range rpOuts {
+		if ob.(map[string]any)["protocol"] == "blackhole" {
+			t.Fatalf("rproxys config must not contain deprecated blackhole outbound: %s", string(rpSpec.Content))
+		}
 	}
 	rpIns := rpDoc["inbounds"].([]any)
 	if len(rpIns) != 2 {
 		t.Fatalf("expected 2 rproxys inbounds (tunnel + mapping), got %d", len(rpIns))
 	}
 	tunnel := rpIns[0].(map[string]any)
+	clients := tunnel["settings"].(map[string]any)["clients"].([]any)
+	rev, ok := clients[0].(map[string]any)["reverse"].(map[string]any)
+	if !ok || rev["tag"] != "rproxy-portal" {
+		t.Fatalf("rproxys tunnel client missing reverse.tag=rproxy-portal: %v", clients[0])
+	}
+	routingRules := rpDoc["routing"].(map[string]any)["rules"].([]any)
+	if len(routingRules) != 1 || routingRules[0].(map[string]any)["outboundTag"] != "rproxy-portal" {
+		t.Fatalf("unexpected rproxys routing rules: %v", routingRules)
+	}
+	if strings.Contains(string(rpSpec.Content), "rproxy.trew.internal") {
+		t.Fatalf("rproxys config must not contain legacy domain rproxy.trew.internal: %s", string(rpSpec.Content))
+	}
 	ss := tunnel["streamSettings"].(map[string]any)
 	if ss["security"] != "tls" {
 		t.Fatalf("expected tls security on rproxys tunnel, got %v", ss["security"])

@@ -164,6 +164,7 @@ func TestDeGWDFullServerMenuAndStatusHeader(t *testing.T) {
 				Services: map[string]string{
 					sys.ServiceNginx:   "active",
 					sys.ServiceXray:    "active",
+					sys.ServiceRproxyS: "inactive",
 					sys.ServiceDoH:     "not-found",
 					sys.ServiceUnbound: "failed",
 				},
@@ -198,10 +199,18 @@ func TestDeGWDFullServerMenuAndStatusHeader(t *testing.T) {
 		"3", "4", "edge.trew-test.local:9443", "443", "",
 		// 3 -> 5: regenerate self-signed cert -> y -> Enter applies
 		"3", "5", "y", "",
-		// 44 -> 1: enable RproxyS -> Enter applies
-		"44", "1", "",
-		// 44 -> 2: disable RproxyS -> Enter applies
-		"44", "2", "",
+		// 44 -> 1: add L4 relay -> Enter applies
+		"44", "1", "203.0.113.10:443", "30443", "1", "1", "",
+		// 44 -> 2: delete L4 relay -> Enter applies
+		"44", "2", "relay_1", "",
+		// 44 -> 3: configure & enable RproxyS tunnel -> Enter applies
+		"44", "3", "24443", "", "", "",
+		// 44 -> 4: add RproxyS mapping -> Enter applies
+		"44", "4", "28080", "192.168.1.10", "8080", "3", "",
+		// 44 -> 5: delete RproxyS mapping -> Enter applies
+		"44", "5", "28080", "",
+		// 44 -> 6: disable RproxyS -> Enter applies
+		"44", "6", "",
 		// 00 -> y: enable auto-update
 		"00", "y",
 		// 2 -> 3: toggle custom_xhttp -> Enter applies
@@ -227,6 +236,7 @@ func TestDeGWDFullServerMenuAndStatusHeader(t *testing.T) {
 		"[ ✓ ]",
 		"[ - ]",
 		"[ ✕ ]",
+		"trew-rproxys     [ - ]",
 		"AutoUpdate",
 		"Debian GNU/Linux 13 (trixie)",
 		"6.12.0-test",
@@ -237,7 +247,11 @@ func TestDeGWDFullServerMenuAndStatusHeader(t *testing.T) {
 		"/main-path",
 		"vless://",
 		"已更新节点 \"main\"。",
-		"已启用 RproxyS。",
+		"已保存端口转发 \"relay_1\"（:30443 -> 203.0.113.10:443）。",
+		"已删除端口转发 \"relay_1\"。",
+		"已配置并启用 RproxyS 隧道（端口 24443，TLS true）。",
+		"已新增 RproxyS 端口映射 :28080 -> 192.168.1.10:8080 (tcp,udp)。",
+		"已删除外部端口 28080 的 RproxyS 映射。",
 		"已停用 RproxyS。",
 		"已重新生成自签证书。",
 		"已切换为：停用。",
@@ -256,8 +270,49 @@ func TestDeGWDFullServerMenuAndStatusHeader(t *testing.T) {
 	if selfSignedCalls != 2 {
 		t.Fatalf("expected 2 self-signed calls (reinstall + regenerate), got %d", selfSignedCalls)
 	}
-	if applyCalls != 9 {
-		t.Fatalf("expected 9 Apply calls, got %d", applyCalls)
+	if applyCalls != 13 {
+		t.Fatalf("expected 13 Apply calls, got %d", applyCalls)
+	}
+}
+
+func TestServerL4RelayAndRproxySPersistence(t *testing.T) {
+	cfgPath, _, _ := testServerSetupConfig(t, t.TempDir())
+
+	relay, err := AddServerL4Relay(cfgPath, config.L4Relay{
+		Enabled:    true,
+		Engine:     "nftables",
+		Network:    "tcp,udp",
+		ListenPort: 30443,
+		TargetHost: "203.0.113.10",
+		TargetPort: 443,
+	})
+	if err != nil {
+		t.Fatalf("AddServerL4Relay failed: %v", err)
+	}
+	if relay.ID == "" {
+		t.Fatal("expected generated relay ID")
+	}
+	if err := DeleteServerL4Relay(cfgPath, relay.ID); err != nil {
+		t.Fatalf("DeleteServerL4Relay failed: %v", err)
+	}
+
+	rp, err := ConfigureServerRproxyS(cfgPath, 24443, "", true, true)
+	if err != nil {
+		t.Fatalf("ConfigureServerRproxyS failed: %v", err)
+	}
+	if !rp.Enabled || rp.TunnelPort != 24443 || !rp.TLS || rp.UUID == "" {
+		t.Fatalf("unexpected RproxyS config: %+v", rp)
+	}
+
+	m := config.PortMapping{Protocol: "tcp,udp", ExtPort: 28080, IntIP: "192.168.1.10", IntPort: 8080}
+	if err := AddServerRproxySMapping(cfgPath, m); err != nil {
+		t.Fatalf("AddServerRproxySMapping failed: %v", err)
+	}
+	if err := AddServerRproxySMapping(cfgPath, m); err == nil {
+		t.Fatal("expected duplicate ExtPort error")
+	}
+	if err := DeleteServerRproxySMapping(cfgPath, 28080); err != nil {
+		t.Fatalf("DeleteServerRproxySMapping failed: %v", err)
 	}
 }
 

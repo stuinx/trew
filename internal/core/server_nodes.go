@@ -217,6 +217,142 @@ func SetServerRproxySEnabled(cfgPath string, enabled bool) (*config.RproxySConfi
 	return &cp, nil
 }
 
+// AddServerL4Relay appends a validated L4 port-forward relay to Server config.
+func AddServerL4Relay(cfgPath string, relay config.L4Relay) (*config.L4Relay, error) {
+	cfg, err := loadServerConfig(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	relay.ID = strings.TrimSpace(relay.ID)
+	if relay.ID == "" {
+		used := map[string]bool{}
+		for _, r := range cfg.Server.L4Relays {
+			used[r.ID] = true
+		}
+		for i := 1; ; i++ {
+			cand := fmt.Sprintf("relay_%d", i)
+			if !used[cand] {
+				relay.ID = cand
+				break
+			}
+		}
+	}
+	if !relay.Enabled {
+		relay.Enabled = true
+	}
+	relay.Engine = strings.ToLower(strings.TrimSpace(relay.Engine))
+	if relay.Engine == "" {
+		relay.Engine = "nginx"
+	}
+	relay.Network = strings.ToLower(strings.TrimSpace(relay.Network))
+	if relay.Network == "" {
+		relay.Network = "tcp"
+	}
+	relay.TargetHost = strings.TrimSpace(relay.TargetHost)
+	cfg.Server.L4Relays = append(cfg.Server.L4Relays, relay)
+	if err := config.Save(cfgPath, cfg); err != nil {
+		return nil, err
+	}
+	cp := relay
+	return &cp, nil
+}
+
+// DeleteServerL4Relay removes an L4 relay by ID and persists config.json.
+func DeleteServerL4Relay(cfgPath, id string) error {
+	cfg, err := loadServerConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	id = strings.TrimSpace(id)
+	idx := -1
+	for i := range cfg.Server.L4Relays {
+		if cfg.Server.L4Relays[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("端口转发 %q 不存在", id)
+	}
+	cfg.Server.L4Relays = append(cfg.Server.L4Relays[:idx], cfg.Server.L4Relays[idx+1:]...)
+	return config.Save(cfgPath, cfg)
+}
+
+// ConfigureServerRproxyS updates Server RproxyS tunnel settings and persists config.json.
+func ConfigureServerRproxyS(cfgPath string, tunnelPort int, uuid string, tls bool, enabled bool) (*config.RproxySConfig, error) {
+	cfg, err := loadServerConfig(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	rp := &cfg.Server.RproxyS
+	if tunnelPort > 0 {
+		rp.TunnelPort = tunnelPort
+	} else if rp.TunnelPort == 0 {
+		rp.TunnelPort = 24443
+	}
+	if u := strings.TrimSpace(uuid); u != "" {
+		rp.UUID = u
+	} else if strings.TrimSpace(rp.UUID) == "" {
+		rp.UUID = newUUIDv4()
+	}
+	rp.TLS = tls
+	rp.Enabled = enabled
+	if err := config.Save(cfgPath, cfg); err != nil {
+		return nil, err
+	}
+	cp := *rp
+	return &cp, nil
+}
+
+// AddServerRproxySMapping validates and appends a port mapping to Server RproxyS.
+func AddServerRproxySMapping(cfgPath string, m config.PortMapping) error {
+	cfg, err := loadServerConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	m.Protocol = strings.ToLower(strings.TrimSpace(m.Protocol))
+	if m.Protocol == "" {
+		m.Protocol = "tcp"
+	}
+	m.IntIP = strings.TrimSpace(m.IntIP)
+	if m.ExtPort < 1 || m.ExtPort > 65535 {
+		return fmt.Errorf("无效外部端口: %d", m.ExtPort)
+	}
+	if m.IntPort < 1 || m.IntPort > 65535 {
+		return fmt.Errorf("无效内网目标端口: %d", m.IntPort)
+	}
+	if m.IntIP == "" {
+		return errors.New("内网目标 IP 不能为空")
+	}
+	for _, existing := range cfg.Server.RproxyS.Mappings {
+		if existing.ExtPort == m.ExtPort {
+			return fmt.Errorf("外部端口 %d 已存在映射", m.ExtPort)
+		}
+	}
+	cfg.Server.RproxyS.Mappings = append(cfg.Server.RproxyS.Mappings, m)
+	return config.Save(cfgPath, cfg)
+}
+
+// DeleteServerRproxySMapping removes a RproxyS mapping by external port and persists config.json.
+func DeleteServerRproxySMapping(cfgPath string, extPort int) error {
+	cfg, err := loadServerConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	idx := -1
+	for i, m := range cfg.Server.RproxyS.Mappings {
+		if m.ExtPort == extPort {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("未找到外部端口 %d 的映射", extPort)
+	}
+	cfg.Server.RproxyS.Mappings = append(cfg.Server.RproxyS.Mappings[:idx], cfg.Server.RproxyS.Mappings[idx+1:]...)
+	return config.Save(cfgPath, cfg)
+}
+
 // UpdateClientWebPort updates Client Web panel port and persists config.json.
 func UpdateClientWebPort(cfgPath string, port int) (int, error) {
 	cfg, err := config.Load(cfgPath)

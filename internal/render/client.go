@@ -714,7 +714,7 @@ func buildClientRproxyS(c *config.ClientConfig) ([]byte, error) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, err
 	}
-	// Ensure outbounds carry sockopt.mark: 255 and tcpUserTimeout: 15000.
+	// Ensure outbounds carry sockopt.mark: 255 and tcpUserTimeout: 15000 (without deprecated blackhole).
 	doc["outbounds"] = []map[string]any{
 		{
 			"tag":      "direct",
@@ -723,7 +723,6 @@ func buildClientRproxyS(c *config.ClientConfig) ([]byte, error) {
 				"sockopt": map[string]any{"mark": clientXrayMark, "tcpUserTimeout": 15000},
 			},
 		},
-		{"tag": "blocked", "protocol": "blackhole"},
 	}
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -743,7 +742,11 @@ func buildClientRproxyC(c *config.ClientConfig) ([]byte, error) {
 			"tag":      "rproxyc-tunnel",
 			"protocol": "vless",
 			"settings": map[string]any{
-				"address": rc.Server, "port": rc.Port, "id": rc.UUID, "encryption": "none",
+				"address":    rc.Server,
+				"port":       rc.Port,
+				"id":         rc.UUID,
+				"encryption": "none",
+				"reverse":    map[string]any{"tag": "rproxy-bridge"},
 			},
 			"streamSettings": map[string]any{
 				"network":  "tcp",
@@ -769,24 +772,13 @@ func buildClientRproxyC(c *config.ClientConfig) ([]byte, error) {
 	rules := []map[string]any{
 		{
 			"type":        "field",
-			"inboundTag":  []string{"bridge"},
-			"domain":      []string{"full:rproxy.trew.internal"},
-			"outboundTag": "rproxyc-tunnel",
-		},
-		{
-			"type":        "field",
-			"inboundTag":  []string{"bridge"},
+			"inboundTag":  []string{"rproxy-bridge"},
 			"outboundTag": "direct",
 		},
 	}
 
 	doc := map[string]any{
-		"log": map[string]any{"access": "none", "loglevel": "warning"},
-		"reverse": map[string]any{
-			"bridges": []map[string]any{
-				{"tag": "bridge", "domain": "rproxy.trew.internal"},
-			},
-		},
+		"log":       map[string]any{"access": "none", "loglevel": "warning"},
 		"outbounds": outbounds,
 		"routing": map[string]any{
 			"rules": rules,

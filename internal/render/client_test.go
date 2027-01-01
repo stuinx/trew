@@ -137,6 +137,34 @@ func TestRenderClientFullStack(t *testing.T) {
 			t.Fatalf("%s missing mark:255 or tcpUserTimeout:15000:\n%s", p, body)
 		}
 	}
+	for _, p := range []string{RproxySClientPath, RproxyCClientPath} {
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(byPath[p]), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := doc["reverse"]; ok {
+			t.Fatalf("%s must not contain legacy top-level reverse block:\n%s", p, byPath[p])
+		}
+		for _, ob := range doc["outbounds"].([]any) {
+			if ob.(map[string]any)["protocol"] == "blackhole" {
+				t.Fatalf("%s must not contain deprecated blackhole outbound:\n%s", p, byPath[p])
+			}
+		}
+		if strings.Contains(byPath[p], "rproxy.trew.internal") {
+			t.Fatalf("%s must not contain legacy rproxy.trew.internal domain:\n%s", p, byPath[p])
+		}
+	}
+	var rcDoc map[string]any
+	_ = json.Unmarshal([]byte(byPath[RproxyCClientPath]), &rcDoc)
+	rcOb0 := rcDoc["outbounds"].([]any)[0].(map[string]any)["settings"].(map[string]any)
+	rcRev, ok := rcOb0["reverse"].(map[string]any)
+	if !ok || rcRev["tag"] != "rproxy-bridge" {
+		t.Fatalf("rproxyc-tunnel outbound missing reverse.tag=rproxy-bridge: %v", rcOb0)
+	}
+	rcRules := rcDoc["routing"].(map[string]any)["rules"].([]any)
+	if len(rcRules) != 1 || rcRules[0].(map[string]any)["outboundTag"] != "direct" {
+		t.Fatalf("unexpected rproxyc routing rules: %v", rcRules)
+	}
 	if !strings.Contains(byPath[WireGuardClientPath], "ListenPort = 51820") {
 		t.Fatalf("unexpected wg0.conf:\n%s", byPath[WireGuardClientPath])
 	}

@@ -635,7 +635,12 @@ func buildServerRproxyS(s *config.ServerConfig) ([]byte, error) {
 			"port":     rp.TunnelPort,
 			"protocol": "vless",
 			"settings": map[string]any{
-				"clients":    []map[string]any{{"id": rp.UUID}},
+				"clients": []map[string]any{
+					{
+						"id":      rp.UUID,
+						"reverse": map[string]any{"tag": "rproxy-portal"},
+					},
+				},
 				"decryption": "none",
 			},
 			"streamSettings": streamSettings,
@@ -663,33 +668,20 @@ func buildServerRproxyS(s *config.ServerConfig) ([]byte, error) {
 		})
 	}
 
-	rules := []map[string]any{
-		{
-			"type":        "field",
-			"inboundTag":  []string{"rproxys-tunnel"},
-			"domain":      []string{"full:rproxy.trew.internal"},
-			"outboundTag": "portal",
-		},
-	}
+	rules := []map[string]any{}
 	if len(mapTags) > 0 {
 		rules = append(rules, map[string]any{
 			"type":        "field",
 			"inboundTag":  mapTags,
-			"outboundTag": "portal",
+			"outboundTag": "rproxy-portal",
 		})
 	}
 
 	doc := map[string]any{
-		"log": map[string]any{"access": "none", "loglevel": "warning"},
-		"reverse": map[string]any{
-			"portals": []map[string]any{
-				{"tag": "portal", "domain": "rproxy.trew.internal"},
-			},
-		},
+		"log":      map[string]any{"access": "none", "loglevel": "warning"},
 		"inbounds": ins,
 		"outbounds": []map[string]any{
 			{"tag": "direct", "protocol": "freedom"},
-			{"tag": "blocked", "protocol": "blackhole"},
 		},
 		"routing": map[string]any{
 			"rules": rules,

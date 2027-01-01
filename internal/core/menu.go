@@ -312,7 +312,15 @@ func printMenuStatusWithDeps(out io.Writer, cfgPath, outDir string, services []s
 		return
 	}
 	for _, service := range services {
-		badge := serviceStatusBadge(status.Services[service])
+		state := status.Services[service]
+		badge := serviceStatusBadge(state)
+		if cfg.Role == config.RoleServer && cfg.Server != nil && !cfg.Server.RproxyS.Enabled && service == sys.ServiceRproxyS {
+			switch strings.ToLower(strings.TrimSpace(state)) {
+			case "active", "running", "started", "failed", "error":
+			default:
+				badge = "[ - ]"
+			}
+		}
 		fmt.Fprintf(out, "  %-16s %s\n", service, badge)
 	}
 	autoBadge := "[ - ]"
@@ -849,28 +857,164 @@ func serverRproxySMenu(cfgPath string, input *bufio.Reader, out io.Writer, apply
 	if err != nil {
 		return err
 	}
+	fmt.Fprintf(out, "L4 端口转发（%d 条）\n", len(cfg.Server.L4Relays))
+	for _, r := range cfg.Server.L4Relays {
+		st := "停用"
+		if r.Enabled {
+			st = "启用"
+		}
+		fmt.Fprintf(out, "  %q  %s  %s  %s  :%d -> %s:%d\n", r.ID, st, r.Network, r.Engine, r.ListenPort, r.TargetHost, r.TargetPort)
+	}
 	rp := cfg.Server.RproxyS
 	state := "停用"
 	if rp.Enabled {
 		state = "启用"
 	}
-	fmt.Fprintf(out, "RproxyS 端口转发状态：%s（隧道端口 %d，映射 %d 条）\n", state, rp.TunnelPort, len(rp.Mappings))
-	for _, m := range rp.Mappings {
-		fmt.Fprintf(out, "  %s  :%d -> %s:%d\n", m.Protocol, m.ExtPort, m.IntIP, m.IntPort)
+	tlsLabel := "关闭"
+	if rp.TLS {
+		tlsLabel = "启用"
 	}
-	fmt.Fprint(out, "操作 1. 启用 RproxyS  2. 停用 RproxyS  0. 返回：")
+	uuidLabel := "(未配置)"
+	if strings.TrimSpace(rp.UUID) != "" {
+		uuidLabel = "(已配置)"
+	}
+	fmt.Fprintf(out, "RproxyS 隧道状态：%s（隧道端口 %d，TLS %s，UUID %s，映射 %d 条）\n", state, rp.TunnelPort, tlsLabel, uuidLabel, len(rp.Mappings))
+	for _, m := range rp.Mappings {
+		fmt.Fprintf(out, "  :%d -> %s:%d (%s)\n", m.ExtPort, m.IntIP, m.IntPort, m.Protocol)
+	}
+	fmt.Fprint(out, "操作 1. 新增端口转发  2. 删除端口转发  3. 配置并启用 RproxyS 隧道  4. 新增 RproxyS 端口映射  5. 删除 RproxyS 端口映射  6. 停用 RproxyS  0. 返回：")
 	val, ok, err := readLine(input)
 	if err != nil || !ok || val == "" || val == "0" {
 		return err
 	}
 	switch val {
 	case "1":
-		if _, err := SetServerRproxySEnabled(cfgPath, true); err != nil {
+		fmt.Fprint(out, "目标地址 host:port（或仅输入主机）：")
+		rawTarget, ok, err := readLine(input)
+		if err != nil || !ok || rawTarget == "" {
 			return err
 		}
-		fmt.Fprintln(out, "已启用 RproxyS。")
+		targetHost, targetPort := rawTarget, 0
+		if idx := strings.LastIndex(rawTarget, ":"); idx > 0 {
+			targetHost = strings.TrimSpace(rawTarget[:idx])
+			p, perr := strconv.Atoi(strings.TrimSpace(rawTarget[idx+1:]))
+			if perr == nil && p >= 1 && p <= 65535 {
+				targetPort = p
+			}
+		}
+		if targetPort == 0 {
+			p, ok, err := promptPort(input, out, "目标端口", 443)
+			if err != nil || !ok {
+				return err
+			}
+			targetPort = p
+		}
+		lp, ok, err := promptPort(input, out, "本地监听端口", 30443)
+		if err != nil || !ok {
+			return err
+		}
+		proto, ok, err := promptRelayProtocol(input, out)
+		if err != nil || !ok {
+			return err
+		}
+		fmt.Fprint(out, "引擎 1. nginx [默认]  2. nftables：")
+		engVal, ok, err := readLine(input)
+		if err != nil || !ok {
+			return err
+		}
+		engine := "nginx"
+		if engVal == "2" {
+			engine = "nftables"
+		} else if engVal != "" && engVal != "1" {
+			return errors.New("无效引擎选项")
+		}
+		relay, err := AddServerL4Relay(cfgPath, config.L4Relay{
+			Enabled:    true,
+			Engine:     engine,
+			Network:    proto,
+			ListenPort: lp,
+			TargetHost: targetHost,
+			TargetPort: targetPort,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "已保存端口转发 %q（:%d -> %s:%d）。\n", relay.ID, relay.ListenPort, relay.TargetHost, relay.TargetPort)
 		return applyNow()
 	case "2":
+		fmt.Fprint(out, "输入要删除的端口转发 ID（留空取消）：")
+		id, ok, err := readLine(input)
+		if err != nil || !ok || id == "" {
+			return err
+		}
+		if err := DeleteServerL4Relay(cfgPath, id); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "已删除端口转发 %q。\n", id)
+		return applyNow()
+	case "3":
+		defPort := rp.TunnelPort
+		if defPort == 0 {
+			defPort = 24443
+		}
+		tp, ok, err := promptPort(input, out, "RproxyS 隧道端口", defPort)
+		if err != nil || !ok {
+			return err
+		}
+		fmt.Fprint(out, "UUID（回车保留原值或自动随机生成）：")
+		uuid, ok, err := readLine(input)
+		if err != nil || !ok {
+			return err
+		}
+		useTLS, err := promptConfirmDefaultYes(input, out, "启用 TLS？ [Y/n] ")
+		if err != nil {
+			return err
+		}
+		updated, err := ConfigureServerRproxyS(cfgPath, tp, uuid, useTLS, true)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "已配置并启用 RproxyS 隧道（端口 %d，TLS %v）。\n", updated.TunnelPort, updated.TLS)
+		return applyNow()
+	case "4":
+		extPort, ok, err := promptPort(input, out, "外部端口", 28080)
+		if err != nil || !ok {
+			return err
+		}
+		fmt.Fprint(out, "内网目标 IP：")
+		intIP, ok, err := readLine(input)
+		if err != nil || !ok || intIP == "" {
+			return err
+		}
+		intPort, ok, err := promptPort(input, out, "内网目标端口", 8080)
+		if err != nil || !ok {
+			return err
+		}
+		proto, ok, err := promptRelayProtocol(input, out)
+		if err != nil || !ok {
+			return err
+		}
+		if err := AddServerRproxySMapping(cfgPath, config.PortMapping{
+			Protocol: proto,
+			ExtPort:  extPort,
+			IntIP:    intIP,
+			IntPort:  intPort,
+		}); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "已新增 RproxyS 端口映射 :%d -> %s:%d (%s)。\n", extPort, intIP, intPort, proto)
+		return applyNow()
+	case "5":
+		extPort, ok, err := promptPort(input, out, "输入要删除的映射外部端口", 28080)
+		if err != nil || !ok {
+			return err
+		}
+		if err := DeleteServerRproxySMapping(cfgPath, extPort); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "已删除外部端口 %d 的 RproxyS 映射。\n", extPort)
+		return applyNow()
+	case "6":
 		if _, err := SetServerRproxySEnabled(cfgPath, false); err != nil {
 			return err
 		}
@@ -878,6 +1022,24 @@ func serverRproxySMenu(cfgPath string, input *bufio.Reader, out io.Writer, apply
 		return applyNow()
 	default:
 		return errors.New("无效选项")
+	}
+}
+
+func promptRelayProtocol(r *bufio.Reader, w io.Writer) (string, bool, error) {
+	fmt.Fprint(w, "协议 1. tcp [默认]  2. udp  3. tcp,udp：")
+	val, ok, err := readLine(r)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	switch val {
+	case "", "1":
+		return "tcp", true, nil
+	case "2":
+		return "udp", true, nil
+	case "3":
+		return "tcp,udp", true, nil
+	default:
+		return "", false, errors.New("无效协议选项")
 	}
 }
 
