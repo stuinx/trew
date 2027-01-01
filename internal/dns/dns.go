@@ -4,10 +4,12 @@ package dns
 import (
 	"bufio"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -219,6 +221,10 @@ func (s *Server) ReloadAdBlockFile(path string) error {
 
 // ListenAndServe starts dual-stack UDP and TCP listeners on addr (default :53).
 func ListenAndServe(addr, upstream, adlistPath string) error {
+	return ListenAndServeWithStats(addr, upstream, adlistPath, "")
+}
+
+func ListenAndServeWithStats(addr, upstream, adlistPath, statsPath string) error {
 	if strings.TrimSpace(addr) == "" {
 		addr = DefaultListenAddr
 	}
@@ -229,7 +235,7 @@ func ListenAndServe(addr, upstream, adlistPath string) error {
 		}
 	}
 
-	udpConn, err := net.ListenPacket("udp", addr)
+	udpConn, err := listenUDP(addr)
 	if err != nil {
 		return fmt.Errorf("listen udp %s: %w", addr, err)
 	}
@@ -241,7 +247,26 @@ func ListenAndServe(addr, upstream, adlistPath string) error {
 	}
 	defer tcpLn.Close()
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
+	if statsPath != "" {
+		if err := os.Remove(statsPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: statsPath, Net: "unix"})
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		if err := os.Chmod(statsPath, 0o600); err != nil {
+			return err
+		}
+		statsServer := &http.Server{ReadHeaderTimeout: 2 * time.Second, WriteTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(srv.Stats.Snapshot())
+		})}
+		defer statsServer.Close()
+		go func() { errCh <- statsServer.Serve(listener) }()
+	}
 	go func() { errCh <- srv.serveUDP(udpConn) }()
 	go func() { errCh <- srv.serveTCP(tcpLn) }()
 	return <-errCh
@@ -249,20 +274,21 @@ func ListenAndServe(addr, upstream, adlistPath string) error {
 
 func (s *Server) serveUDP(pc net.PacketConn) error {
 	buf := make([]byte, maxUDPBufSize)
+	control := make([]byte, 128)
 	for {
-		n, raddr, err := pc.ReadFrom(buf)
+		n, raddr, replyControl, err := readUDP(pc, buf, control)
 		if err != nil {
 			return err
 		}
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
-		go func(query []byte, peer net.Addr) {
+		go func(query, replyControl []byte, peer net.Addr) {
 			resp, err := s.HandleQuery(query, extractIP(peer), "udp")
 			if err != nil {
 				return
 			}
-			_, _ = pc.WriteTo(resp, peer)
-		}(pkt, raddr)
+			writeUDP(pc, resp, replyControl, peer)
+		}(pkt, append([]byte(nil), replyControl...), raddr)
 	}
 }
 
@@ -423,13 +449,13 @@ func BuildNXDOMAIN(query []byte, questionEnd int) ([]byte, error) {
 		return nil, errors.New("invalid query bounds for NXDOMAIN")
 	}
 	resp := make([]byte, questionEnd)
-	copy(resp[0:2], query[0:2])                   // TXID
-	resp[2] = 0x80 | (query[2] & 0x01)            // QR=1, preserve RD
-	resp[3] = 0x80 | 0x03                         // RA=1, RCODE=3 (NXDOMAIN)
-	binary.BigEndian.PutUint16(resp[4:6], 1)      // QDCOUNT=1
-	binary.BigEndian.PutUint16(resp[6:8], 0)      // ANCOUNT=0
-	binary.BigEndian.PutUint16(resp[8:10], 0)     // NSCOUNT=0
-	binary.BigEndian.PutUint16(resp[10:12], 0)    // ARCOUNT=0
+	copy(resp[0:2], query[0:2])                // TXID
+	resp[2] = 0x80 | (query[2] & 0x01)         // QR=1, preserve RD
+	resp[3] = 0x80 | 0x03                      // RA=1, RCODE=3 (NXDOMAIN)
+	binary.BigEndian.PutUint16(resp[4:6], 1)   // QDCOUNT=1
+	binary.BigEndian.PutUint16(resp[6:8], 0)   // ANCOUNT=0
+	binary.BigEndian.PutUint16(resp[8:10], 0)  // NSCOUNT=0
+	binary.BigEndian.PutUint16(resp[10:12], 0) // ARCOUNT=0
 	copy(resp[12:questionEnd], query[12:questionEnd])
 	return resp, nil
 }

@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -203,6 +205,16 @@ func (c *ClientConfig) validate() error {
 	for _, id := range c.MainPool {
 		if !seenNodes[id] {
 			return fmt.Errorf("main_pool references unknown node %q", id)
+		}
+	}
+	if c.DNS.Listen != "" {
+		host, port, err := net.SplitHostPort(c.DNS.Listen)
+		number, numberErr := strconv.Atoi(port)
+		if err != nil || numberErr != nil || (host != "" && net.ParseIP(host) == nil) {
+			return errors.New("dns.listen must be an IP address and numeric port")
+		}
+		if err := checkPort("dns.listen", number); err != nil {
+			return err
 		}
 	}
 	if len(c.DNS.CNUpstreams) == 0 {

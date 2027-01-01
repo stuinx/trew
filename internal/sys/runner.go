@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -53,6 +54,7 @@ type Report struct {
 	Arch             string `json:"arch"`
 	InitSystem       string `json:"init_system"`
 	IsLXC            bool   `json:"is_lxc"`
+	NginxLegacyHTTP2 bool   `json:"nginx_legacy_http2,omitempty"`
 	NginxHTTP3       bool   `json:"nginx_http3"`
 	StreamModulePath string `json:"stream_module_path,omitempty"`
 }
@@ -131,6 +133,13 @@ func PreflightWithRunner(r Runner) (Report, error) {
 
 	// Detect Nginx HTTP/3 support via `nginx -V`.
 	if out, err := r.Run(ctx, "nginx", "-V"); err == nil || strings.Contains(out, "configure arguments:") {
+		if _, version, ok := strings.Cut(out, "nginx version: nginx/"); ok && len(strings.Fields(version)) > 0 {
+			major, minor, found := strings.Cut(strings.Fields(version)[0], ".")
+			minor, _, _ = strings.Cut(minor, ".")
+			majorNum, majorErr := strconv.Atoi(major)
+			minorNum, minorErr := strconv.Atoi(minor)
+			rep.NginxLegacyHTTP2 = found && majorErr == nil && minorErr == nil && majorNum == 1 && minorNum < 25
+		}
 		if strings.Contains(out, "http_v3_module") {
 			rep.NginxHTTP3 = true
 		}

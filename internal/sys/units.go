@@ -62,6 +62,7 @@ Wants=network-online.target
 [Service]
 Type=forking
 PIDFile=/run/trew-nginx.pid
+LimitNOFILE=65535
 ExecStartPre=/usr/sbin/nginx -t -c %s
 ExecStart=/usr/sbin/nginx -c %s
 ExecReload=/usr/sbin/nginx -c %s -s reload
@@ -74,7 +75,7 @@ WantedBy=multi-user.target
 `, conf, conf, conf, conf), nil
 
 	case ServiceUnbound:
-		conf := filepath.Join(cur, "unbound/unbound.conf")
+		conf := unboundRuntimeConfig
 		return fmt.Sprintf(`[Unit]
 Description=trew standalone Unbound DNS resolver
 After=network-online.target
@@ -171,6 +172,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/mosdns start -c %s
+ExecStartPost=/usr/local/bin/trew _wait-mosdns
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536
@@ -188,13 +190,13 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%s _dns --listen :53 --upstream 127.0.0.1:5341 --adlist %s
+ExecStart=%s _dns --listen :53 --upstream 127.0.0.1:5341 --stats-socket %s --adlist %s
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
-`, DefaultBinaryPath, adlist), nil
+`, DefaultBinaryPath, filepath.Join(out, "dns-stats.sock"), adlist), nil
 
 	case ServiceFWD1:
 		conf := filepath.Join(cur, "fwd1/config.json")
@@ -268,6 +270,7 @@ description="trew standalone Nginx"
 command="/usr/sbin/nginx"
 command_args="-c %s"
 pidfile="/run/trew-nginx.pid"
+rc_ulimit="-n 65535"
 extra_started_commands="reload"
 
 depend() {
@@ -286,7 +289,7 @@ reload() {
 `, conf, conf, conf), nil
 
 	case ServiceUnbound:
-		conf := filepath.Join(cur, "unbound/unbound.conf")
+		conf := unboundRuntimeConfig
 		return fmt.Sprintf(`#!/sbin/openrc-run
 name="trew-unbound"
 description="trew standalone Unbound DNS resolver"
@@ -381,6 +384,10 @@ command_args="start -c %s"
 command_background=true
 pidfile="/run/trew-mosdns.pid"
 
+start_post() {
+    /usr/local/bin/trew _wait-mosdns
+}
+
 depend() {
     need net
 }
@@ -392,14 +399,14 @@ depend() {
 name="trew-dns"
 description="trew built-in :53 DNS adblock & stats service"
 command="%s"
-command_args="_dns --listen :53 --upstream 127.0.0.1:5341 --adlist %s"
+command_args="_dns --listen :53 --upstream 127.0.0.1:5341 --stats-socket %s --adlist %s"
 command_background=true
 pidfile="/run/trew-dns.pid"
 
 depend() {
     need net
 }
-`, DefaultBinaryPath, adlist), nil
+`, DefaultBinaryPath, filepath.Join(out, "dns-stats.sock"), adlist), nil
 
 	case ServiceFWD1:
 		conf := filepath.Join(cur, "fwd1/config.json")

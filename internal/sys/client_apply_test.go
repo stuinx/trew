@@ -67,7 +67,7 @@ func TestApplyClientOfflineFailureAndTakeoverConfirmRecover(t *testing.T) {
 	// 1. Offline xray test failure must not switch current symlink.
 	mr := newSystemdMockRunner()
 	mr.runFunc = func(name string, args ...string) (string, error) {
-		if name == "xray" {
+		if name == "env" && len(args) > 1 && args[1] == "xray" {
 			return "bad config", errors.New("exit status 1")
 		}
 		return "", nil

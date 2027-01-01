@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -95,7 +97,7 @@ func ApplyClient(cfg *config.Config, cfgPath, outDir, rulesDir string, runner Ru
 		if !rendered[p] {
 			continue
 		}
-		if out, err := runner.Run(ctx, "xray", "run", "-test", "-config", filepath.Join(stageDir, p)); err != nil {
+		if out, err := runner.Run(ctx, "env", "XRAY_LOCATION_ASSET="+rulesDir, "xray", "run", "-test", "-config", filepath.Join(stageDir, p)); err != nil {
 			_ = os.RemoveAll(stageDir)
 			return fmt.Errorf("xray offline test failed for %s: %w (%s)", p, err, strings.TrimSpace(out))
 		}
@@ -104,6 +106,9 @@ func ApplyClient(cfg *config.Config, cfgPath, outDir, rulesDir string, runner Ru
 	currentLink := filepath.Join(outDir, "current")
 	prevTarget, _ := os.Readlink(currentLink)
 	services := activeServicesForClient(rendered)
+	if err := installServices(ctx, rep.InitSystem, outDir, stageDir, services, cfg.Client, runner); err != nil {
+		return err
+	}
 
 	// 3. Persist undo journal BEFORE stopping :53 stub or switching current symlink.
 	undo := TakeoverUndo{
@@ -111,8 +116,15 @@ func ApplyClient(cfg *config.Config, cfgPath, outDir, rulesDir string, runner Ru
 		ConfigPath:     cfgPath,
 		PreviousTarget: prevTarget,
 		InitSystem:     rep.InitSystem,
-		StoppedStubs:   append([]string(nil), conflictingPort53Stubs...),
-		StartedSvcs:    services,
+
+		StartedSvcs: services,
+	}
+	if _, port, _ := net.SplitHostPort(cfg.Client.DNS.Listen); port == "" || port == "53" {
+		for _, stub := range conflictingPort53Stubs {
+			if queryServiceStatus(ctx, rep.InitSystem, stub, runner) == "active" {
+				undo.StoppedStubs = append(undo.StoppedStubs, stub)
+			}
+		}
 	}
 	if err := saveTakeoverUndo(outDir, &undo); err != nil {
 		_ = os.RemoveAll(stageDir)
@@ -120,34 +132,25 @@ func ApplyClient(cfg *config.Config, cfgPath, outDir, rulesDir string, runner Ru
 	}
 
 	// 4. Stop conflicting :53 stub services.
-	disablePort53Stubs(ctx, rep.InitSystem, runner)
+	for _, stub := range undo.StoppedStubs {
+		stopService(ctx, rep.InitSystem, stub, runner)
+	}
 
 	// 5. Atomically switch <outDir>/current symlink.
 	if err := switchSymlinkAtomic(currentLink, stageDir); err != nil {
-		return fmt.Errorf("switch current symlink: %w", err)
+		return errors.Join(fmt.Errorf("switch current symlink: %w", err), RecoverTakeover(outDir, runner))
 	}
 
 	// 6. Start/reload Client services; roll back on any failure.
-	var started []string
 	for _, svc := range services {
 		if err := restartService(ctx, rep.InitSystem, svc, runner); err != nil {
-			if prevTarget != "" {
-				_ = switchSymlinkAtomic(currentLink, prevTarget)
-				for _, prevSvc := range started {
-					_ = restartService(ctx, rep.InitSystem, prevSvc, runner)
-				}
-				_ = restartService(ctx, rep.InitSystem, svc, runner)
-			} else {
-				_ = os.Remove(currentLink)
-			}
-			return fmt.Errorf("start/reload %s failed (rolled back): %w", svc, err)
+			return errors.Join(fmt.Errorf("start/reload %s: %w", svc, err), RecoverTakeover(outDir, runner))
 		}
-		started = append(started, svc)
 	}
 
 	// 7. Promote prior active config to cfgPath+".prev" and record current active config.
 	if err := recordAppliedConfig(cfgPath, outDir, cfg); err != nil {
-		return fmt.Errorf("save applied snapshot: %w", err)
+		return errors.Join(fmt.Errorf("save applied snapshot: %w", err), RecoverTakeover(outDir, runner))
 	}
 	return nil
 }
@@ -201,16 +204,55 @@ func RecoverTakeover(outDir string, runner Runner) error {
 		_ = os.Remove(currentLink)
 	}
 
-	// Best-effort restart of previously stopped :53 stubs.
+	var restoreErr error
 	for _, stub := range undo.StoppedStubs {
-		_ = restartService(ctx, undo.InitSystem, stub, runner)
+		restoreErr = errors.Join(restoreErr, restartService(ctx, undo.InitSystem, stub, runner))
 	}
-
+	if undo.PreviousTarget != "" {
+		var priorServices []string
+		for _, service := range AllClientServices {
+			base := service + ".unit"
+			source := filepath.Join(undo.PreviousTarget, base)
+			if _, err := os.Stat(source); os.IsNotExist(err) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			dest, mode := "/etc/init.d/"+service, "0755"
+			if undo.InitSystem == InitSystemd {
+				dest, mode = "/etc/systemd/system/"+service+".service", "0644"
+			}
+			if err := installFile(ctx, source, dest, mode, runner); err != nil {
+				return err
+			}
+			priorServices = append(priorServices, service)
+		}
+		if len(priorServices) > 0 && undo.InitSystem == InitSystemd {
+			if output, err := runner.Run(ctx, "systemctl", "daemon-reload"); err != nil {
+				return fmt.Errorf("restore service definitions: %w (%s)", err, output)
+			}
+		}
+		// The nftables sets need to exist before mosdns starts.
+		if slices.Contains(priorServices, ServiceNft) {
+			restoreErr = errors.Join(restoreErr, restartService(ctx, undo.InitSystem, ServiceNft, runner))
+		}
+		for _, service := range priorServices {
+			if service != ServiceNft {
+				restoreErr = errors.Join(restoreErr, restartService(ctx, undo.InitSystem, service, runner))
+			}
+		}
+	}
+	if restoreErr != nil {
+		return restoreErr
+	}
 	return os.Remove(undoPath)
 }
 
 func activeServicesForClient(rendered map[string]bool) []string {
 	var svcs []string
+	if rendered[render.NftClientPath] {
+		svcs = append(svcs, ServiceNft)
+	}
 	if rendered[render.MosdnsClientPath] {
 		svcs = append(svcs, ServiceMosdns, ServiceDNS)
 	}
@@ -229,24 +271,8 @@ func activeServicesForClient(rendered map[string]bool) []string {
 	if rendered[render.WireGuardClientPath] {
 		svcs = append(svcs, ServiceWG)
 	}
-	if rendered[render.NftClientPath] {
-		svcs = append(svcs, ServiceNft)
-	}
-	return svcs
-}
 
-func disablePort53Stubs(ctx context.Context, initSys string, runner Runner) {
-	switch initSys {
-	case InitSystemd:
-		for _, svc := range conflictingPort53Stubs {
-			_, _ = runner.Run(ctx, "systemctl", "disable", "--now", svc)
-		}
-	case InitOpenRC:
-		for _, svc := range conflictingPort53Stubs {
-			_, _ = runner.Run(ctx, "rc-service", svc, "stop")
-			_, _ = runner.Run(ctx, "rc-update", "del", svc, "default")
-		}
-	}
+	return svcs
 }
 
 func stopService(ctx context.Context, initSys, svc string, runner Runner) {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +32,8 @@ const (
 // ServerOptions controls platform-specific rendering details.
 type ServerOptions struct {
 	StreamModulePath string
+	OutDir           string
+	LegacyHTTP2      bool
 	EnableHTTP3      *bool
 }
 
@@ -77,7 +80,7 @@ func RenderServerWithOptions(cfg *config.Config, opts ServerOptions) ([]FileSpec
 	files = append(files, FileSpec{Path: XrayServerPath, Content: xrayJSON, Mode: 0o600})
 
 	if s.Preset == config.PresetFull || len(routes) > 0 || hasSharedReality(realityInbounds) || hasNginxL4(s.L4Relays) {
-		nginxConf := buildServerNginx(s, routes, realityInbounds, opts.StreamModulePath, enableHTTP3)
+		nginxConf := buildServerNginx(s, routes, realityInbounds, opts.StreamModulePath, enableHTTP3, opts.OutDir, opts.LegacyHTTP2)
 		files = append(files, FileSpec{Path: NginxServerPath, Content: []byte(nginxConf), Mode: 0o644})
 		files = append(files, FileSpec{Path: DecoyIndexPath, Content: []byte(buildDecoyHTML(s)), Mode: 0o644})
 	}
@@ -238,7 +241,7 @@ func buildServerXray(s *config.ServerConfig) ([]httpRoute, []config.Inbound, []b
 	return routes, reality, append(data, '\n'), nil
 }
 
-func buildServerNginx(s *config.ServerConfig, routes []httpRoute, reality []config.Inbound, streamModule string, enableHTTP3 bool) string {
+func buildServerNginx(s *config.ServerConfig, routes []httpRoute, reality []config.Inbound, streamModule string, enableHTTP3 bool, outDir string, legacyHTTP2 bool) string {
 	var b strings.Builder
 	sharedReality := hasSharedReality(reality)
 	needStream := sharedReality || hasNginxL4(s.L4Relays)
@@ -345,7 +348,15 @@ events {
 	}
 	decoy := s.DecoyRoot
 	if decoy == "" {
-		decoy = "/var/lib/trew/decoy"
+		if outDir == "" {
+			outDir = "/var/lib/trew"
+		}
+		decoy = filepath.Join(outDir, "current", "decoy")
+	}
+
+	http2Listen := ""
+	if legacyHTTP2 {
+		http2Listen = " http2"
 	}
 
 	seenTCPReuse := map[int]bool{}
@@ -362,7 +373,7 @@ events {
 		b.WriteString("    server {\n")
 		if sharedReality && k.port == s.ListenPort {
 			// All HTTP virtual hosts sharing the stream-muxed main port must listen on internal proxy_protocol port.
-			b.WriteString(fmt.Sprintf("        listen 127.0.0.1:%d ssl proxy_protocol;\n", internalHTTPSPort))
+			b.WriteString(fmt.Sprintf("        listen 127.0.0.1:%d ssl proxy_protocol%s;\n", internalHTTPSPort, http2Listen))
 			b.WriteString("        set_real_ip_from 127.0.0.1;\n        real_ip_header proxy_protocol;\n")
 		} else {
 			reuse := ""
@@ -370,7 +381,7 @@ events {
 				seenTCPReuse[k.port] = true
 				reuse = " reuseport"
 			}
-			b.WriteString(fmt.Sprintf("        listen %d ssl%s;\n", k.port, reuse))
+			b.WriteString(fmt.Sprintf("        listen %d ssl%s%s;\n", k.port, reuse, http2Listen))
 		}
 		if enableHTTP3 {
 			reuse := ""
@@ -380,13 +391,15 @@ events {
 			}
 			b.WriteString(fmt.Sprintf("        listen %d quic%s;\n", k.port, reuse))
 		}
-		b.WriteString("        http2 on;\n")
+		if !legacyHTTP2 {
+			b.WriteString("        http2 on;\n")
+		}
 		b.WriteString(fmt.Sprintf("        server_name %s;\n", k.host))
 		b.WriteString(fmt.Sprintf("        ssl_certificate %s;\n        ssl_certificate_key %s;\n", certPath, keyPath))
 		if enableHTTP3 {
 			b.WriteString(fmt.Sprintf("        add_header Alt-Svc 'h3=\":%d\"; ma=86400';\n", pubPort))
 		}
-		b.WriteString(fmt.Sprintf("        root %s;\n        index index.html;\n", decoy))
+		b.WriteString(fmt.Sprintf("        root %q;\n        index index.html;\n", decoy))
 
 		if k == mainKey && s.EnableDoH {
 			b.WriteString(fmt.Sprintf("\n        location /dq {\n            proxy_pass http://%s/dq;\n            proxy_http_version 1.1;\n            proxy_set_header Host $host;\n            proxy_buffering off;\n        }\n", internalDoHAddr))

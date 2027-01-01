@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,6 +42,8 @@ func ApplyServer(cfg *config.Config, cfgPath, outDir string, runner Runner) erro
 	enableH3 := rep.NginxHTTP3
 	files, err := render.RenderServerWithOptions(cfg, render.ServerOptions{
 		StreamModulePath: rep.StreamModulePath,
+		OutDir:           outDir,
+		LegacyHTTP2:      rep.NginxLegacyHTTP2,
 		EnableHTTP3:      &enableH3,
 	})
 	if err != nil {
@@ -77,7 +80,7 @@ func ApplyServer(cfg *config.Config, cfgPath, outDir string, runner Runner) erro
 
 	// 2. Offline validation before touching current symlink or live services.
 	if rendered[render.NginxServerPath] {
-		if out, err := runner.Run(ctx, "nginx", "-t", "-c", filepath.Join(stageDir, render.NginxServerPath)); err != nil {
+		if out, err := runner.Run(ctx, "nginx", "-t", "-g", "worker_rlimit_nofile 65535;", "-c", filepath.Join(stageDir, render.NginxServerPath)); err != nil {
 			_ = os.RemoveAll(stageDir)
 			return fmt.Errorf("nginx offline test failed: %w (%s)", err, strings.TrimSpace(out))
 		}
@@ -101,6 +104,11 @@ func ApplyServer(cfg *config.Config, cfgPath, outDir string, runner Runner) erro
 		}
 	}
 
+	services := activeServicesForServer(cfg.Server, rendered)
+	if err := installServices(ctx, rep.InitSystem, outDir, stageDir, services, nil, runner); err != nil {
+		return err
+	}
+
 	// 3. Disable conflicting distro services (never touch /etc/resolv.conf).
 	disableConflictingDistroServices(ctx, rep.InitSystem, runner)
 
@@ -112,18 +120,39 @@ func ApplyServer(cfg *config.Config, cfgPath, outDir string, runner Runner) erro
 	}
 
 	// 5. Start/reload managed services; rollback current symlink and reload previous services on any failure.
-	services := activeServicesForServer(cfg.Server, rendered)
+	if rendered[render.UnboundServerPath] {
+		if err := syncUnbound(ctx, stageDir, runner); err != nil {
+			if prevTarget != "" {
+				return errors.Join(err, switchSymlinkAtomic(currentLink, prevTarget))
+			}
+			return errors.Join(err, os.Remove(currentLink))
+		}
+	}
 	var started []string
 	for _, svc := range services {
 		if err := restartService(ctx, rep.InitSystem, svc, runner); err != nil {
+			recovery, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
 			if prevTarget != "" {
-				_ = switchSymlinkAtomic(currentLink, prevTarget)
-				for _, prevSvc := range started {
-					_ = restartService(ctx, rep.InitSystem, prevSvc, runner)
+				if restore := switchSymlinkAtomic(currentLink, prevTarget); restore != nil {
+					return errors.Join(err, restore)
 				}
-				_ = restartService(ctx, rep.InitSystem, svc, runner)
+				if rendered[render.UnboundServerPath] {
+					if _, exists := os.Stat(filepath.Join(prevTarget, render.UnboundServerPath)); exists == nil {
+						if restore := syncUnbound(recovery, prevTarget, runner); restore != nil {
+							return errors.Join(err, restore)
+						}
+					}
+				}
+				for _, prevSvc := range started {
+					err = errors.Join(err, restartService(recovery, rep.InitSystem, prevSvc, runner))
+				}
+				err = errors.Join(err, restartService(recovery, rep.InitSystem, svc, runner))
 			} else {
-				_ = os.Remove(currentLink)
+				for _, startedSvc := range append(started, svc) {
+					stopService(recovery, rep.InitSystem, startedSvc, runner)
+				}
+				err = errors.Join(err, os.Remove(currentLink))
 			}
 			return fmt.Errorf("start/reload %s failed (rolled back): %w", svc, err)
 		}
@@ -182,8 +211,14 @@ func ServiceStatuses(outDir string, runner Runner) map[string]string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	statuses := make(map[string]string, len(AllServerServices))
-	for _, svc := range AllServerServices {
+	services := append([]string(nil), AllServerServices...)
+	for _, service := range AllClientServices {
+		if !slices.Contains(services, service) {
+			services = append(services, service)
+		}
+	}
+	statuses := make(map[string]string, len(services))
+	for _, svc := range services {
 		statuses[svc] = queryServiceStatus(ctx, rep.InitSystem, svc, runner)
 	}
 	return statuses

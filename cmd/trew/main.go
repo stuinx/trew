@@ -37,6 +37,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "version", "-v", "--version":
 		fmt.Fprintf(stdout, "trew %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 		return nil
+	case "menu":
+		return core.RunMenu(args[1:], stdin, stdout, stderr)
+	case "web":
+		return core.RunWeb(args[1:], stderr)
+	case "update":
+		return core.RunUpdate(args[1:], stdout, stderr)
 	case "init":
 		return core.RunInit(args[1:], stdout, stderr)
 	case "validate":
@@ -55,6 +61,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return core.RunClient(args[1:], stdin, stdout, stderr)
 	case "node":
 		return core.RunNode(args[1:], stdin, stdout, stderr)
+	case "_wait-mosdns":
+		return core.WaitMosdns()
 	case "_doh":
 		return cmdDoH(args[1:], stderr)
 	case "_dns":
@@ -72,6 +80,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage: trew <command> [flags]
 
 Commands:
+  menu       Interactive status and operations
+  web        Serve the embedded HTTPS administration panel
+  update     Run the installed release updater
   init       Initialize default config.json (--role server|client [--preset full|landing|relay])
   validate   Validate config.json
   preflight  Inspect OS, init system, container, and Nginx capabilities [--json]
@@ -185,9 +196,10 @@ func cmdDNS(args []string, stderr io.Writer) error {
 	fs := newFS("_dns", stderr)
 	listen := fs.String("listen", dns.DefaultListenAddr, "listen address")
 	upstream := fs.String("upstream", dns.DefaultUpstream, "upstream DNS address")
+	statsSocket := fs.String("stats-socket", "", "Unix socket for local DNS statistics")
 	adlist := fs.String("adlist", "", "adblock domain list file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return dns.ListenAndServe(*listen, *upstream, *adlist)
+	return dns.ListenAndServeWithStats(*listen, *upstream, *adlist, *statsSocket)
 }

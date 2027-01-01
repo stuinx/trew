@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>trew administration</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><h1>trew</h1><p>Gateway administration</p></header>
+<nav aria-label="Administration">
+<button data-tab="overview">Overview</button>
+<button data-tab="nodes">Nodes &amp; routing</button>
+<button data-tab="dns">DNS activity</button>
+<button data-tab="network">Forwarding, WG &amp; DDNS</button>
+<button data-tab="system">Backup &amp; updates</button>
+</nav>
+<main>
+<section id="data"><h2 id="heading">Overview</h2><pre id="result" aria-live="polite"></pre>
+<div id="dns-log" hidden>
+<p id="dns-counts" aria-live="polite"></p>
+<div class="table-wrap"><table>
+<thead><tr><th>Time</th><th>Client</th><th>Domain</th><th>Type</th><th>Action</th><th>Latency</th></tr></thead>
+<tbody id="dns-rows"></tbody>
+</table></div>
+</div></section>
+<section id="system" hidden>
+<h2>Backup &amp; updates</h2>
+<a href="/api/backup">Download configuration backup</a>
+<button id="update">Install verified update</button>
+<p role="status" id="update-status"></p>
+</section>
+</main>
+</body>
+</html>

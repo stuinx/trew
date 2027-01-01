@@ -68,9 +68,8 @@ func TestRenderClientFullStack(t *testing.T) {
 	for _, want := range []string{
 		"127.0.0.1:5341",
 		"lazy_cache_ttl: 86400",
-		"mask4: 32",
-		"set_name: listB",
-		"set_name: listW",
+		"nftset ip,trew,listB,ipv4_addr,32",
+		"nftset ip,trew,listW,ipv4_addr,32",
 		"threshold: 100",
 		"qtype 28",
 		"hk1.example.com",
@@ -119,8 +118,8 @@ func TestRenderClientFullStack(t *testing.T) {
 		`"fwd0-in"`,
 		`"192.168.50.0/24"`,
 		`"mark": 255`,
-		`"geosite:openai"`,
-		`"geosite:steam"`,
+		`"domain:openai.com"`,
+		`"domain:steampowered.com"`,
 		`"main-pool"`,
 	} {
 		if !strings.Contains(xrayStr, want) {

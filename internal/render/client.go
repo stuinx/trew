@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -68,7 +69,8 @@ func RenderClient(cfg *config.Config, rulesDir string) ([]FileSpec, error) {
 		FileSpec{Path: NftClientPath, Content: []byte(buildClientNft(c)), Mode: 0o600},
 	)
 
-	xrayJSON, err := buildClientXray(c)
+	_, geositeErr := os.Stat(filepath.Join(rulesDir, "geosite.dat"))
+	xrayJSON, err := buildClientXray(c, geositeErr == nil)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +121,7 @@ func buildClientMosdns(c *config.ClientConfig, rulesDir string) string {
 		}
 		sort.Strings(hostKeys)
 		for _, k := range hostKeys {
-			b.WriteString(fmt.Sprintf("        - \"%s %s\"\n", k, c.DNS.Hosts[k]))
+			b.WriteString(fmt.Sprintf("        - %q\n", k+" "+c.DNS.Hosts[k]))
 		}
 	}
 
@@ -156,39 +158,26 @@ func buildClientMosdns(c *config.ClientConfig, rulesDir string) string {
 		}
 	}
 
-	// Base CN domain lists & CHNROUTE IP set
-	directList := filepath.Join(rulesDir, "direct-list.txt")
-	chinaList := filepath.Join(rulesDir, "china-list.txt")
+	// Mosdns requires listed files to exist, including on a fresh installation.
+	b.WriteString("\n  - tag: cn_domains\n    type: domain_set\n    args:\n      exps: [full:trew-cn-placeholder.invalid]\n")
+	var domainFiles []string
+	for _, name := range []string{"direct-list.txt", "china-list.txt"} {
+		file := filepath.Join(rulesDir, name)
+		if _, err := os.Stat(file); err == nil {
+			domainFiles = append(domainFiles, file)
+		}
+	}
+	if len(domainFiles) > 0 {
+		b.WriteString("      files:\n")
+		for _, file := range domainFiles {
+			fmt.Fprintf(&b, "        - %q\n", file)
+		}
+	}
+	b.WriteString("\n  - tag: chnroute_ips\n    type: ip_set\n    args:\n      ips: [127.0.0.1/32]\n")
 	chnRoute := filepath.Join(rulesDir, "chnroute.txt")
-	b.WriteString(fmt.Sprintf("\n  - tag: cn_domains\n    type: domain_set\n    args:\n      files:\n        - %q\n        - %q\n", directList, chinaList))
-	b.WriteString(fmt.Sprintf("\n  - tag: chnroute_ips\n    type: ip_set\n    args:\n      files:\n        - %q\n", chnRoute))
-
-	// Native nftset plugins with mask4: 32
-	b.WriteString(`
-  - tag: nft_listB
-    type: nftset
-    args:
-      - table_family: ip
-        table_name: trew
-        set_name: listB
-        mask4: 32
-
-  - tag: nft_listW
-    type: nftset
-    args:
-      - table_family: ip
-        table_name: trew
-        set_name: listW
-        mask4: 32
-
-  - tag: nft_v2node
-    type: nftset
-    args:
-      - table_family: ip
-        table_name: trew
-        set_name: V2NODE
-        mask4: 32
-`)
+	if _, err := os.Stat(chnRoute); err == nil {
+		fmt.Fprintf(&b, "      files:\n        - %q\n", chnRoute)
+	}
 
 	// Upstreams: CN concurrent & Global DoH
 	b.WriteString("\n  - tag: forward_cn\n    type: forward\n    args:\n      concurrent: 2\n      upstreams:\n")
@@ -212,13 +201,13 @@ func buildClientMosdns(c *config.ClientConfig, rulesDir string) string {
     type: sequence
     args:
       - exec: $query_global
-      - exec: $nft_listB
+      - exec: nftset ip,trew,listB,ipv4_addr,32
 
   - tag: query_force_direct
     type: sequence
     args:
       - exec: $forward_cn
-      - exec: $nft_listW
+      - exec: nftset ip,trew,listW,ipv4_addr,32
 
   - tag: query_cn_with_check
     type: sequence
@@ -247,7 +236,7 @@ func buildClientMosdns(c *config.ClientConfig, rulesDir string) string {
       - matches: qname $node_domains
         exec: $forward_cn
       - matches: qname $node_domains
-        exec: $nft_v2node
+        exec: nftset ip,trew,V2NODE,ipv4_addr,32
       - matches: has_resp
         exec: accept
       - matches: qname $force_proxy_domains
@@ -255,7 +244,9 @@ func buildClientMosdns(c *config.ClientConfig, rulesDir string) string {
       - matches: qname $force_direct_domains
         exec: goto query_force_direct
       - matches: qname $cn_domains
-        exec: goto fallback_cn_global
+        exec: $fallback_cn_global
+      - matches: has_resp
+        exec: accept
       - exec: goto query_global
 
   - tag: udp_server
@@ -309,13 +300,16 @@ func buildClientNft(c *config.ClientConfig) string {
 
     chain prerouting {
         type filter hook prerouting priority mangle; policy accept;
-        iifname "lo" return
+        iifname "lo" meta mark != 0x9 return
+        meta mark != 0x9 fib daddr type local return
         udp dport { 67, 68, 123, 5353 } return
-        tcp dport { 53, 5341, 9896 } return
-        udp dport { 53, 5341, 9896 } return
+        tcp dport { 5341, 9896 } return
+        udp dport { 5341, 9896 } return
 `)
 	if c.DNS.BlockPort53 {
 		b.WriteString("        tcp dport { 53, 853 } drop\n        udp dport { 53, 853 } drop\n")
+	} else {
+		b.WriteString("        tcp dport 53 return\n        udp dport 53 return\n")
 	}
 	if c.DNS.BlockQUIC {
 		b.WriteString("        udp dport 443 drop\n")
@@ -331,6 +325,7 @@ func buildClientNft(c *config.ClientConfig) string {
     chain output {
         type route hook output priority mangle; policy accept;
         meta mark 0xff return
+        fib daddr type local return
         udp dport { 67, 68, 123, 5353 } return
         tcp dport { 53, 5341, 9896 } return
         udp dport { 53, 5341, 9896 } return
@@ -353,7 +348,7 @@ func buildClientNft(c *config.ClientConfig) string {
 	return b.String()
 }
 
-func buildClientXray(c *config.ClientConfig) ([]byte, error) {
+func buildClientXray(c *config.ClientConfig, geosite bool) ([]byte, error) {
 	inbounds := []map[string]any{
 		{
 			"tag":      "tproxy-in",
@@ -482,7 +477,10 @@ func buildClientXray(c *config.ClientConfig) ([]byte, error) {
 
 	// NodeSM 9 groups
 	for _, def := range nodeSMDefs(c.NodeSM) {
-		domains := append([]string{def.geosite}, def.domains...)
+		domains := def.domains
+		if geosite {
+			domains = append([]string{"ext:geosite.dat:" + strings.TrimPrefix(def.geosite, "geosite:")}, domains...)
+		}
 		rule := map[string]any{
 			"type":   "field",
 			"domain": domains,
@@ -579,7 +577,7 @@ func buildNodeOutbound(n *protocol.Node) map[string]any {
 	}
 	switch cp.Security {
 	case protocol.SecurityTLS:
-		tlsCfg := map[string]any{"allowInsecure": cp.AllowInsecure}
+		tlsCfg := map[string]any{}
 		if cp.SNI != "" {
 			tlsCfg["serverName"] = cp.SNI
 		}
@@ -591,7 +589,7 @@ func buildNodeOutbound(n *protocol.Node) map[string]any {
 		ss["realitySettings"] = map[string]any{
 			"serverName":  cp.SNI,
 			"fingerprint": cp.Fingerprint,
-			"publicKey":   cp.PublicKey,
+			"password":    cp.PublicKey,
 			"shortId":     cp.ShortID,
 		}
 	}
@@ -599,24 +597,13 @@ func buildNodeOutbound(n *protocol.Node) map[string]any {
 	var settings map[string]any
 	switch cp.Protocol {
 	case protocol.ProtocolVLESS:
-		user := map[string]any{"id": cp.UUID, "encryption": "none"}
+		settings = map[string]any{"address": cp.Host, "port": cp.Port, "id": cp.UUID, "encryption": "none"}
 		if cp.Flow != "" {
-			user["flow"] = cp.Flow
-		}
-		settings = map[string]any{
-			"vnext": []map[string]any{{
-				"address": cp.Host,
-				"port":    cp.Port,
-				"users":   []map[string]any{user},
-			}},
+			settings["flow"] = cp.Flow
 		}
 	case protocol.ProtocolVMess:
 		settings = map[string]any{
-			"vnext": []map[string]any{{
-				"address": cp.Host,
-				"port":    cp.Port,
-				"users":   []map[string]any{{"id": cp.UUID, "alterId": 0}},
-			}},
+			"address": cp.Host, "port": cp.Port, "id": cp.UUID, "security": "auto",
 		}
 	case protocol.ProtocolTrojan:
 		settings = map[string]any{
@@ -750,11 +737,7 @@ func buildClientRproxyC(c *config.ClientConfig) ([]byte, error) {
 			"tag":      "rproxyc-tunnel",
 			"protocol": "vless",
 			"settings": map[string]any{
-				"vnext": []map[string]any{{
-					"address": rc.Server,
-					"port":    rc.Port,
-					"users":   []map[string]any{{"id": rc.UUID, "encryption": "none"}},
-				}},
+				"address": rc.Server, "port": rc.Port, "id": rc.UUID, "encryption": "none",
 			},
 			"streamSettings": map[string]any{
 				"network":  "tcp",

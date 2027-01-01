@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/stuinx/trew/internal/config"
 	"github.com/stuinx/trew/internal/protocol"
@@ -282,4 +284,17 @@ func runClientTakeover(args []string, stdout, stderr io.Writer) error {
 	default:
 		return fmt.Errorf("unknown client takeover action %q (expected confirm|recover)", args[0])
 	}
+}
+
+// WaitMosdns keeps activation pending until the local upstream accepts TCP connections.
+func WaitMosdns() error {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", "127.0.0.1:5341", 150*time.Millisecond)
+		if err == nil {
+			return conn.Close()
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return errors.New("mosdns did not open TCP 127.0.0.1:5341")
 }
