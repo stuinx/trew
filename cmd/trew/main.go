@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 
 	"github.com/stuinx/trew/internal/config"
@@ -20,6 +21,7 @@ var (
 	version              = "v0.1.0-dev"
 	isInteractiveTermFn  = core.IsInteractiveTerminal
 	defaultMenuConfigLoc = core.DefaultConfigPath
+	defaultMenuOutDir    = sys.DefaultOutDir
 )
 
 func main() {
@@ -35,8 +37,14 @@ func main() {
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		if isInteractiveTermFn(stdin, stdout) {
-			if _, err := os.Stat(defaultMenuConfigLoc); err == nil {
-				return core.RunMenu([]string{"--config", defaultMenuConfigLoc}, stdin, stdout, stderr)
+			_, cfgErr := os.Stat(defaultMenuConfigLoc)
+			_, appliedErr := os.Stat(filepath.Join(defaultMenuOutDir, sys.AppliedConfigFilename))
+			if cfgErr == nil && appliedErr == nil {
+				return core.RunMenu([]string{"--config", defaultMenuConfigLoc, "--out", defaultMenuOutDir}, stdin, stdout, stderr)
+			}
+			if cfgErr == nil && appliedErr != nil {
+				fmt.Fprintf(stdout, "检测到配置文件 %s 但尚未完成应用（缺少 %s）；请先修复证书或运行 trew apply，或显式运行 trew menu。\n\n",
+					defaultMenuConfigLoc, filepath.Join(defaultMenuOutDir, sys.AppliedConfigFilename))
 			}
 		}
 		printUsage(stdout)

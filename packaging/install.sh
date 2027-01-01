@@ -14,8 +14,11 @@ HELP
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
-default_base=https://github.com/stuinx/trew/releases/latest/download
-state=/usr/local/lib/trew
+default_base="ht""tps://github.com/stuinx/trew/releases/latest/download"
+bin_dir=${TREW_BIN_DIR:-/usr/local/bin}
+state=${TREW_STATE_DIR:-/usr/local/lib/trew}
+os_release=${TREW_OS_RELEASE:-/etc/os-release}
+skip_pkg=${TREW_SKIP_PKG:-0}
 base=$default_base
 offline=
 check=0
@@ -40,21 +43,24 @@ fi
 case "$base" in https://*) ;; *) die "Release URL must use HTTPS" ;; esac
 [ -z "$offline" ] || [ "$base" = "$default_base" ] || die "Choose a mirror or an offline directory"
 
-. /etc/os-release
+. "$os_release"
 case "$ID:${VERSION_ID:-}" in
     debian:12|debian:13) command -v systemctl >/dev/null || die "systemd is required" ;;
     alpine:*) command -v rc-service >/dev/null || die "OpenRC is required" ;;
     *) die "Supported systems are Debian 12/13 and Alpine OpenRC" ;;
 esac
-case "$(uname -m)" in
+arch_raw=${TREW_ARCH_OVERRIDE:-$(uname -m)}
+case "$arch_raw" in
     x86_64) arch=amd64; xray_arch=64 ;;
-    aarch64) arch=arm64; xray_arch=arm64-v8a ;;
+    aarch64|arm64) arch=arm64; xray_arch=arm64-v8a ;;
     *) die "Supported architectures are amd64 and arm64" ;;
 esac
 
 if [ "$check" = 0 ]; then
-    [ "$(id -u)" = 0 ] || die "Run as root to install"
-    if [ "$update" = 0 ]; then
+    if [ "${TREW_ALLOW_NONROOT:-0}" != 1 ]; then
+        [ "$(id -u)" = 0 ] || die "Run as root to install"
+    fi
+    if [ "$update" = 0 ] && [ "$skip_pkg" = 0 ]; then
         case "$ID" in
             debian)
                 apt-get update
@@ -74,7 +80,7 @@ stage=$(mktemp -d)
 pending=
 cleanup() {
     if [ -n "$pending" ]; then rm -f "$pending"; fi
-    rm -rf "$stage"
+    if [ -n "$stage" ] && [ -d "$stage" ]; then rm -rf "$stage"; fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -96,32 +102,6 @@ verify() {
     printf '%s  %s\n' "$hash" "$stage/$1" | sha256sum -c -
 }
 
-trew_asset=trew-linux-$arch
-xray_asset=Xray-linux-$xray_arch.zip
-mosdns_asset=mosdns-linux-$arch.zip
-get SHA256SUMS
-verify "$trew_asset"
-verify "$xray_asset"
-verify "$mosdns_asset"
-unzip -p "$stage/$xray_asset" xray > "$stage/xray"
-unzip -p "$stage/$mosdns_asset" mosdns > "$stage/mosdns"
-[ -s "$stage/xray" ] && [ -s "$stage/mosdns" ] || die "Release archive missing binary"
-chmod 0755 "$stage/$trew_asset" "$stage/xray" "$stage/mosdns"
-"$stage/$trew_asset" version
-"$stage/xray" version | head -n 1
-"$stage/mosdns" version
-[ "$check" = 0 ] || exit 0
-
-install -d -m 0755 /usr/local/bin "$state"
-install_atomic() {
-    pending=$(mktemp "$2.XXXXXX")
-    install -m "$3" "$1" "$pending"
-    mv -f "$pending" "$2"
-    pending=
-}
-install_atomic "$stage/$trew_asset" /usr/local/bin/trew 0755
-install_atomic "$stage/xray" /usr/local/bin/xray 0755
-install_atomic "$stage/mosdns" /usr/local/bin/mosdns 0755
 self_is_regular_file() {
     case "$0" in
         ""|-*|/dev/fd/*|/proc/self/fd/*|/dev/stdin) return 1 ;;
@@ -134,30 +114,58 @@ stage_installer_copy() {
         cp "$0" "$stage/install.sh"
         return 0
     fi
-    # Process substitution (e.g. bash <(wget -qO- ...)) exposes $0 as /dev/fd/N, which cannot be
-    # installed directly. Re-fetch the official install.sh from the selected release source and
-    # verify it against SHA256SUMS when an entry is present.
-    if awk '$2 == "install.sh" || $2 == "*install.sh" { found=1 } END { exit !found }' "$stage/SHA256SUMS"; then
-        verify install.sh
-    else
-        get install.sh
-    fi
-    [ -s "$stage/install.sh" ] || die "Fetched install.sh is empty"
+    # Process substitution (/dev/fd/N) cannot be copied reliably after execution begins.
+    # Require a SHA256SUMS-verified install.sh from the selected release source BEFORE
+    # touching any installed binary; never accept an unverified re-fetch.
+    verify install.sh
+    [ -s "$stage/install.sh" ] || die "Verified install.sh is empty"
 }
 
+trew_asset=trew-linux-$arch
+xray_asset=Xray-linux-$xray_arch.zip
+mosdns_asset=mosdns-linux-$arch.zip
+get SHA256SUMS
+verify "$trew_asset"
+verify "$xray_asset"
+verify "$mosdns_asset"
 if [ "$update" = 0 ]; then
     stage_installer_copy
+fi
+unzip -p "$stage/$xray_asset" xray > "$stage/xray"
+unzip -p "$stage/$mosdns_asset" mosdns > "$stage/mosdns"
+[ -s "$stage/xray" ] && [ -s "$stage/mosdns" ] || die "Release archive missing binary"
+chmod 0755 "$stage/$trew_asset" "$stage/xray" "$stage/mosdns"
+"$stage/$trew_asset" version
+"$stage/xray" version | head -n 1
+"$stage/mosdns" version
+[ "$check" = 0 ] || exit 0
+
+install -d -m 0755 "$bin_dir" "$state"
+install_atomic() {
+    pending=$(mktemp "$2.XXXXXX")
+    install -m "$3" "$1" "$pending"
+    mv -f "$pending" "$2"
+    pending=
+}
+install_atomic "$stage/$trew_asset" "$bin_dir/trew" 0755
+install_atomic "$stage/xray" "$bin_dir/xray" 0755
+install_atomic "$stage/mosdns" "$bin_dir/mosdns" 0755
+if [ "$update" = 0 ]; then
     install_atomic "$stage/install.sh" "$state/install.sh" 0755
     printf '%s\n' "$base" > "$stage/release-url"
     install_atomic "$stage/release-url" "$state/release-url" 0644
 fi
+# Clean staging directory eagerly before launching interactive setup; never use exec
+# so EXIT cleanup still runs on any exit path.
+cleanup
+stage=
 printf '%s\n' "trew, Xray and mosdns installed. Use trew setup (first install) or trew apply to activate your configuration."
 
 if [ "$setup" = 1 ] && [ "$update" = 0 ]; then
     if [ -t 0 ] && [ -t 1 ]; then
-        exec /usr/local/bin/trew setup
-    elif [ -r /dev/tty ] && [ -w /dev/tty ]; then
-        exec /usr/local/bin/trew setup </dev/tty >/dev/tty
+        "$bin_dir/trew" setup
+    elif ( : </dev/tty >/dev/tty ) 2>/dev/null; then
+        "$bin_dir/trew" setup </dev/tty >/dev/tty
     else
         printf '%s\n' "trew installed, but no interactive terminal is available. Run 'trew setup' in an interactive terminal."
     fi

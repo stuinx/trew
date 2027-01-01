@@ -3,6 +3,7 @@ package core
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -38,16 +39,23 @@ func IsInteractiveTerminal(stdin io.Reader, stdout io.Writer) bool {
 
 // SetupDeps injects side-effecting operations for testing RunSetup without touching live services.
 type SetupDeps struct {
+	IsInteractive  func(stdin io.Reader, stdout io.Writer) bool
 	RunMenu        func(args []string, stdin io.Reader, stdout, stderr io.Writer) error
 	Apply          func(cfgPath, outDir string, runner sys.Runner) error
 	Status         func(cfgPath, outDir string, runner sys.Runner) (*StatusReport, error)
 	ImportCert     func(cfgPath, outDir, certFile, keyFile string) (cert.Status, error)
 	SelfSignedCert func(cfgPath, outDir string, extraHosts []string, now time.Time) (cert.Status, error)
 	RenewCert      func(ctx context.Context, opts RenewCertOptions) (RenewCertResult, error)
-	Runner         sys.Runner
+	// BeforeWrite is an optional test hook invoked right after user confirmation and before
+	// atomic no-clobber config creation to exercise concurrent file/symlink creation races.
+	BeforeWrite func(cfgPath string)
+	Runner      sys.Runner
 }
 
 func (d SetupDeps) withDefaults() SetupDeps {
+	if d.IsInteractive == nil {
+		d.IsInteractive = IsInteractiveTerminal
+	}
 	if d.RunMenu == nil {
 		d.RunMenu = RunMenu
 	}
@@ -89,8 +97,11 @@ func runSetupWithDeps(cfgPath, outDir string, stdin io.Reader, stdout, stderr io
 	}
 	outDir = normalizeOutDir(outDir)
 
-	// Existing config must never be overwritten: hand off directly to management menu.
-	if _, err := os.Stat(cfgPath); err == nil {
+	// Use Lstat so even a dangling symlink is detected and never overwritten.
+	if _, err := os.Lstat(cfgPath); err == nil {
+		if _, statErr := os.Stat(cfgPath); statErr != nil {
+			return fmt.Errorf("目标配置路径 %s 已存在但不可读取（可能为悬空符号链接），拒绝覆盖: %w", cfgPath, statErr)
+		}
 		fmt.Fprintf(stdout, "检测到已有配置文件 %s，保留现有配置并进入管理菜单。\n", cfgPath)
 		return deps.RunMenu([]string{"--config", cfgPath, "--out", outDir}, stdin, stdout, stderr)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -182,21 +193,31 @@ func runSetupWithDeps(cfgPath, outDir string, stdin io.Reader, stdout, stderr io
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("配置校验失败: %w", err)
 	}
-	if err := config.Save(cfgPath, cfg); err != nil {
+
+	if deps.BeforeWrite != nil {
+		deps.BeforeWrite(cfgPath)
+	}
+	// Atomic O_CREATE|O_EXCL write guarantees an existing file or dangling symlink created
+	// between initial check and confirmation is never clobbered.
+	if err := saveConfigNoClobber(cfgPath, cfg); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("配置文件 %s 在确认期间已存在（含符号链接），为防止覆盖已中止写入；请检查该文件或运行 trew menu", cfgPath)
+		}
 		return fmt.Errorf("写入配置文件 %s 失败: %w", cfgPath, err)
 	}
 	fmt.Fprintf(stdout, "[1/3] 已写入配置文件 %s\n", cfgPath)
 
+	cfgFlags := fmt.Sprintf("--config %s --out %s", cfgPath, outDir)
 	// Prepare certificate according to selected mode.
 	switch certMode {
 	case config.CertSelfSigned:
 		if _, err := deps.SelfSignedCert(cfgPath, outDir, nil, time.Now().UTC()); err != nil {
-			return fmt.Errorf("生成自签证书失败（配置已保存在 %s）: %w", cfgPath, err)
+			return fmt.Errorf("生成自签证书失败（配置已保存在 %s；排查后可运行 trew server cert self-signed %s && trew apply %s，再运行 trew menu）: %w", cfgPath, cfgFlags, cfgFlags, err)
 		}
 		fmt.Fprintf(stdout, "[2/3] 已生成并安装自签证书到 %s\n", filepath.Join(outDir, "certs"))
 	case config.CertPEM:
 		if _, err := deps.ImportCert(cfgPath, outDir, pemCertFile, pemKeyFile); err != nil {
-			return fmt.Errorf("导入 PEM 证书失败（配置已保存在 %s）: %w", cfgPath, err)
+			return fmt.Errorf("导入 PEM 证书失败（配置已保存在 %s；修正证书路径后可运行 trew server cert import --cert <CERT> --key <KEY> %s && trew apply %s，再运行 trew menu）: %w", cfgPath, cfgFlags, cfgFlags, err)
 		}
 		fmt.Fprintf(stdout, "[2/3] 已导入并安装 PEM 证书到 %s\n", filepath.Join(outDir, "certs"))
 	case config.CertHTTP01:
@@ -211,13 +232,13 @@ func runSetupWithDeps(cfgPath, outDir string, stdin io.Reader, stdout, stderr io
 			Runner:           deps.Runner,
 		})
 		if err != nil {
-			return fmt.Errorf("ACME HTTP-01 证书签发失败（请确认域名已解析且 80 端口可达；配置已保存在 %s）: %w", cfgPath, err)
+			return fmt.Errorf("ACME HTTP-01 证书签发失败（配置已保存在 %s；请确认域名已解析且 80 端口可达后，重新运行 trew server cert renew --yes %s && trew apply %s，完成后再运行 trew menu）: %w", cfgPath, cfgFlags, cfgFlags, err)
 		}
 		fmt.Fprintf(stdout, "[2/3] 已通过 ACME HTTP-01 签发并安装证书到 %s\n", filepath.Join(outDir, "certs"))
 	}
 
 	if err := deps.Apply(cfgPath, outDir, deps.Runner); err != nil {
-		return fmt.Errorf("应用配置并启动服务失败（可用 trew status / trew apply 排查）: %w", err)
+		return fmt.Errorf("应用配置并启动服务失败（配置已保存在 %s；可用 trew status %s 排查后重跑 trew apply %s，完成后再运行 trew menu）: %w", cfgPath, cfgFlags, cfgFlags, err)
 	}
 	fmt.Fprintln(stdout, "[3/3] 服务已应用并启动。")
 
@@ -242,7 +263,40 @@ func runSetupWithDeps(cfgPath, outDir string, stdin io.Reader, stdout, stderr io
 	fmt.Fprintln(stdout, "安装完成！后续常用操作：")
 	fmt.Fprintln(stdout, "  - 进入管理菜单：运行 trew（交互终端）或 trew menu")
 	fmt.Fprintf(stdout, "  - 导出分享链接（含节点凭证，默认不在此回显）：%s\n", exportCmd)
+
+	// In an interactive terminal, automatically enter the management menu after setup succeeds,
+	// passing the buffered reader so any pre-buffered input bytes are preserved.
+	if deps.IsInteractive(stdin, stdout) {
+		fmt.Fprintln(stdout)
+		return deps.RunMenu([]string{"--config", cfgPath, "--out", outDir}, reader, stdout, stderr)
+	}
 	return nil
+}
+
+func saveConfigNoClobber(cfgPath string, cfg *config.Config) error {
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	f, err := os.OpenFile(cfgPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(cfgPath)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(cfgPath)
+		return err
+	}
+	return f.Close()
 }
 
 func readLine(r *bufio.Reader) (string, bool, error) {
@@ -267,21 +321,49 @@ func promptDomain(r *bufio.Reader, w io.Writer) (string, bool, error) {
 			return "", false, err
 		}
 		if isValidSetupDomain(val) {
-			return strings.ToLower(val), true, nil
+			return strings.ToLower(strings.TrimSpace(val)), true, nil
 		}
-		fmt.Fprintln(w, "域名格式无效，请输入不含协议头、空格或路径的有效域名。")
+		fmt.Fprintln(w, "域名格式无效，请输入合法 ASCII 域名（每段 1-63 位字母/数字/连字符，首尾不能为连字符）。")
 	}
 }
 
+// isValidSetupDomain enforces strict ASCII DNS label syntax (RFC 1035/1123) to prevent
+// Nginx template metacharacters or malformed hostnames from entering server config.
 func isValidSetupDomain(d string) bool {
-	d = strings.TrimSpace(d)
-	if d == "" || len(d) > 253 || strings.ContainsAny(d, " \t/:\\") || !strings.Contains(d, ".") {
+	d = strings.ToLower(strings.TrimSpace(d))
+	if len(d) < 3 || len(d) > 253 {
 		return false
 	}
-	if strings.HasPrefix(d, ".") || strings.HasSuffix(d, ".") || strings.Contains(d, "..") {
+	labels := strings.Split(d, ".")
+	if len(labels) < 2 {
 		return false
 	}
-	return true
+	for _, label := range labels {
+		if len(label) < 1 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			isLower := c >= 'a' && c <= 'z'
+			isDigit := c >= '0' && c <= '9'
+			if !isLower && !isDigit && c != '-' {
+				return false
+			}
+		}
+	}
+	// Reject all-numeric TLD (e.g. IPv4 literals).
+	tld := labels[len(labels)-1]
+	allDigits := true
+	for i := 0; i < len(tld); i++ {
+		if tld[i] < '0' || tld[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	return !allDigits
 }
 
 func promptPort(r *bufio.Reader, w io.Writer, label string, def int) (int, bool, error) {
