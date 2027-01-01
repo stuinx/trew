@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/stuinx/trew/internal/config"
@@ -26,6 +28,17 @@ type AddNodeOptions struct {
 	ShareMainPort bool
 	RealityTarget string
 	ShortID       string
+}
+
+// UpdateNodeOptions selectively updates mutable fields on an existing Server inbound node.
+type UpdateNodeOptions struct {
+	UUID          *string
+	Path          *string
+	RealityTarget *string
+	ShortID       *string
+	ListenPort    *int
+	PublicPort    *int
+	ShareMainPort *bool
 }
 
 // ExportedNode pairs an inbound ID and protocol with its shareable URI.
@@ -119,6 +132,191 @@ func AddServerNode(cfgPath string, opts AddNodeOptions) (*config.Inbound, error)
 		return nil, err
 	}
 	return &in, nil
+}
+
+// UpdateServerNode selectively updates UUID, Path, RealityTarget, ShortID, or port fields on an inbound node.
+func UpdateServerNode(cfgPath, id string, opts UpdateNodeOptions) (*config.Inbound, error) {
+	cfg, err := loadServerConfig(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	id = strings.TrimSpace(id)
+	for i := range cfg.Server.Inbounds {
+		if cfg.Server.Inbounds[i].ID != id {
+			continue
+		}
+		in := &cfg.Server.Inbounds[i]
+		if opts.UUID != nil {
+			u := strings.TrimSpace(*opts.UUID)
+			if u != "" {
+				in.UUID = u
+			}
+		}
+		switch in.Protocol {
+		case config.InboundVLESSXHTTP, config.InboundVMessWS:
+			if opts.Path != nil {
+				p := strings.TrimSpace(*opts.Path)
+				if p != "" {
+					if !strings.HasPrefix(p, "/") {
+						p = "/" + p
+					}
+					in.Path = p
+				}
+			}
+		case config.InboundVLESSReality:
+			if opts.RealityTarget != nil {
+				t := strings.TrimSpace(*opts.RealityTarget)
+				if t != "" {
+					in.RealityTarget = t
+				}
+			}
+			if opts.ShortID != nil {
+				s := strings.TrimSpace(*opts.ShortID)
+				if s != "" {
+					in.ShortID = s
+				}
+			}
+		}
+		if opts.ShareMainPort != nil {
+			in.ShareMainPort = *opts.ShareMainPort
+		}
+		if opts.ListenPort != nil {
+			in.ListenPort = *opts.ListenPort
+		}
+		if opts.PublicPort != nil {
+			in.PublicPort = *opts.PublicPort
+		}
+		if err := config.Save(cfgPath, cfg); err != nil {
+			return nil, err
+		}
+		cp := *in
+		return &cp, nil
+	}
+	return nil, fmt.Errorf("server node %q not found", id)
+}
+
+// SetServerRproxySEnabled toggles Server RproxyS port forwarding and persists config.json.
+func SetServerRproxySEnabled(cfgPath string, enabled bool) (*config.RproxySConfig, error) {
+	cfg, err := loadServerConfig(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Server.RproxyS.Enabled = enabled
+	if enabled {
+		if cfg.Server.RproxyS.TunnelPort == 0 {
+			cfg.Server.RproxyS.TunnelPort = 24443
+		}
+		if strings.TrimSpace(cfg.Server.RproxyS.UUID) == "" {
+			cfg.Server.RproxyS.UUID = newUUIDv4()
+		}
+	}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		return nil, err
+	}
+	cp := cfg.Server.RproxyS
+	return &cp, nil
+}
+
+// UpdateClientWebPort updates Client Web panel port and persists config.json.
+func UpdateClientWebPort(cfgPath string, port int) (int, error) {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return 0, err
+	}
+	if cfg.Role != config.RoleClient || cfg.Client == nil {
+		return 0, errors.New("operation requires role=client config")
+	}
+	if port < 1 || port > 65535 {
+		return 0, fmt.Errorf("无效 Web 端口: %d", port)
+	}
+	cfg.Client.Web.Port = port
+	if err := config.Save(cfgPath, cfg); err != nil {
+		return 0, err
+	}
+	return port, nil
+}
+
+// UpdateClientWebPassword atomically writes a new Client Web panel password (min 16 chars)
+// to web-password alongside config.json with mode 0600 without ever returning or logging it.
+func UpdateClientWebPassword(cfgPath, password string) (string, error) {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return "", err
+	}
+	if cfg.Role != config.RoleClient || cfg.Client == nil {
+		return "", errors.New("operation requires role=client config")
+	}
+	pw := strings.TrimRight(password, "\r\n")
+	if len(pw) < 16 {
+		return "", errors.New("Web 密码长度至少为 16 位")
+	}
+	pwPath := filepath.Join(filepath.Dir(cfgPath), "web-password")
+	if err := os.MkdirAll(filepath.Dir(pwPath), 0o755); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(pwPath), ".web-pw-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, err := tmp.WriteString(pw + "\n"); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return "", err
+	}
+	if err := os.Rename(tmpName, pwPath); err != nil {
+		cleanup()
+		return "", err
+	}
+	return pwPath, nil
+}
+
+// UpdateServerDomainPorts updates the server domain, listen port, public port, and NATMode flag.
+func UpdateServerDomainPorts(cfgPath, domain string, listenPort, publicPort int) (*config.ServerConfig, error) {
+	cfg, err := loadServerConfig(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if domain != "" {
+		if !isValidSetupDomain(domain) {
+			return nil, fmt.Errorf("域名格式无效: %q", domain)
+		}
+		cfg.Server.Domain = domain
+	}
+	if listenPort > 0 {
+		if listenPort < 1 || listenPort > 65535 {
+			return nil, fmt.Errorf("无效监听端口: %d", listenPort)
+		}
+		cfg.Server.ListenPort = listenPort
+	}
+	if publicPort > 0 {
+		if publicPort < 1 || publicPort > 65535 {
+			return nil, fmt.Errorf("无效公网端口: %d", publicPort)
+		}
+		cfg.Server.PublicPort = publicPort
+	}
+	cfg.Server.NATMode = cfg.Server.PublicPort != cfg.Server.ListenPort
+	if err := config.Save(cfgPath, cfg); err != nil {
+		return nil, err
+	}
+	cp := *cfg.Server
+	return &cp, nil
 }
 
 // SetServerNodeEnabled toggles an inbound's enabled flag and persists config.json.

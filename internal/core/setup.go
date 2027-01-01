@@ -105,6 +105,7 @@ func runSetupWithDeps(cfgPath, outDir string, stdin io.Reader, stdout, stderr io
 	}
 	outDir = normalizeOutDir(outDir)
 
+	reader := bufio.NewReader(stdin)
 	// Use Lstat so even a dangling symlink is detected and never overwritten.
 	if _, err := os.Lstat(cfgPath); err == nil {
 		if _, statErr := os.Stat(cfgPath); statErr != nil {
@@ -117,18 +118,34 @@ func runSetupWithDeps(cfgPath, outDir string, stdin io.Reader, stdout, stderr io
 		if existing.Role != config.RoleServer {
 			return fmt.Errorf("已有 %s 配置，请用 --config 指定独立的 Server 配置路径", existing.Role)
 		}
-		fmt.Fprintf(stdout, "检测到已有配置文件 %s，保留现有配置并进入管理菜单。\n", cfgPath)
-		return deps.RunMenu([]string{"--config", cfgPath, "--out", outDir}, stdin, stdout, stderr)
+		reinstall, err := promptExistingConfigChoice(reader, stdout, cfgPath)
+		if err != nil {
+			return err
+		}
+		if !reinstall {
+			fmt.Fprintf(stdout, "保留现有配置并进入管理菜单。\n")
+			return deps.RunMenu([]string{"--config", cfgPath, "--out", outDir}, reader, stdout, stderr)
+		}
+		return runServerWizard(cfgPath, outDir, true, true, reader, stdin, stdout, stderr, deps)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("检查配置文件 %s 失败: %w", cfgPath, err)
 	}
 
-	reader := bufio.NewReader(stdin)
-	fmt.Fprintln(stdout, "=== trew Server (full) 中文首装向导 ===")
-	fmt.Fprintln(stdout, "说明：仅在最后一步确认后才会写入配置与启动服务；按 Ctrl+C 或直接结束输入可随时取消。")
+	return runServerWizard(cfgPath, outDir, false, true, reader, stdin, stdout, stderr, deps)
+}
+
+func runServerWizard(cfgPath, outDir string, reinstall, enterMenu bool, reader *bufio.Reader, stdin io.Reader, stdout, stderr io.Writer, deps SetupDeps) error {
+	deps = deps.withDefaults()
+	if reinstall {
+		fmt.Fprintln(stdout, "=== trew Server (full) 重新运行安装向导 ===")
+		fmt.Fprintf(stdout, "说明：仅在最后一步确认后才会将原配置备份至 %s.bak 并写入新配置；按 Ctrl+C 或直接结束输入可随时取消。\n", cfgPath)
+	} else {
+		fmt.Fprintln(stdout, "=== trew Server (full) 中文首装向导 ===")
+		fmt.Fprintln(stdout, "说明：仅在最后一步确认后才会写入配置与启动服务；按 Ctrl+C 或直接结束输入可随时取消。")
+	}
 	fmt.Fprintln(stdout)
 
-	domain, ok, err := promptDomain(reader, stdout)
+	domain, parsedPort, ok, err := promptDomainOrPort(reader, stdout)
 	if err != nil {
 		return err
 	}
@@ -137,13 +154,20 @@ func runSetupWithDeps(cfgPath, outDir string, stdin io.Reader, stdout, stderr io
 		return nil
 	}
 
-	listenPort, ok, err := promptPort(reader, stdout, "请输入服务器实际监听端口", 443)
-	if err != nil {
-		return err
+	defaultListen := 443
+	if parsedPort > 0 {
+		defaultListen = parsedPort
 	}
-	if !ok {
-		fmt.Fprintln(stdout, "已取消安装，未写入任何文件。")
-		return nil
+	listenPort := parsedPort
+	if listenPort == 0 {
+		listenPort, ok, err = promptPort(reader, stdout, "请输入服务器实际监听端口", defaultListen)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			fmt.Fprintln(stdout, "已取消安装，未写入任何文件。")
+			return nil
+		}
 	}
 
 	publicPort, ok, err := promptPort(reader, stdout, "请输入公网访问端口（NAT 映射端口，非 NAT 直接回车）", listenPort)
@@ -184,10 +208,17 @@ func runSetupWithDeps(cfgPath, outDir string, stdin io.Reader, stdout, stderr io
 		fmt.Fprintf(stdout, "  私钥文件:   %s\n", pemKeyFile)
 	}
 	fmt.Fprintf(stdout, "  配置文件:   %s\n", cfgPath)
+	if reinstall {
+		fmt.Fprintf(stdout, "  原配置备份: %s.bak\n", cfgPath)
+	}
 	fmt.Fprintf(stdout, "  运行目录:   %s\n", outDir)
 	fmt.Fprintln(stdout)
 
-	confirmed, err := promptConfirm(reader, stdout, "确认写入配置、准备证书并启动服务？[y/N]: ")
+	confirmPrompt := "确认写入配置、准备证书并启动服务？[y/N]: "
+	if reinstall {
+		confirmPrompt = "确认备份原配置、写入新配置、准备证书并启动服务？[y/N]: "
+	}
+	confirmed, err := promptConfirm(reader, stdout, confirmPrompt)
 	if err != nil {
 		return err
 	}
@@ -212,15 +243,22 @@ func runSetupWithDeps(cfgPath, outDir string, stdin io.Reader, stdout, stderr io
 	if deps.BeforeWrite != nil {
 		deps.BeforeWrite(cfgPath)
 	}
-	// Atomic O_CREATE|O_EXCL write guarantees an existing file or dangling symlink created
-	// between initial check and confirmation is never clobbered.
-	if err := saveConfigNoClobber(cfgPath, cfg); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("配置文件 %s 在确认期间已存在（含符号链接），为防止覆盖已中止写入；请检查该文件或运行 trew menu", cfgPath)
+	if reinstall {
+		if err := backupAndReplaceConfig(cfgPath, cfg); err != nil {
+			return fmt.Errorf("备份并写入配置文件 %s 失败: %w", cfgPath, err)
 		}
-		return fmt.Errorf("写入配置文件 %s 失败: %w", cfgPath, err)
+		fmt.Fprintf(stdout, "[1/3] 已备份原配置至 %s.bak 并写入新配置 %s\n", cfgPath, cfgPath)
+	} else {
+		// Atomic O_CREATE|O_EXCL write guarantees an existing file or dangling symlink created
+		// between initial check and confirmation is never clobbered.
+		if err := saveConfigNoClobber(cfgPath, cfg); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("配置文件 %s 在确认期间已存在（含符号链接），为防止覆盖已中止写入；请检查该文件或运行 trew menu", cfgPath)
+			}
+			return fmt.Errorf("写入配置文件 %s 失败: %w", cfgPath, err)
+		}
+		fmt.Fprintf(stdout, "[1/3] 已写入配置文件 %s\n", cfgPath)
 	}
-	fmt.Fprintf(stdout, "[1/3] 已写入配置文件 %s\n", cfgPath)
 
 	cfgFlags := fmt.Sprintf("--config %s --out %s", cfgPath, outDir)
 	// Prepare certificate according to selected mode.
@@ -281,11 +319,72 @@ func runSetupWithDeps(cfgPath, outDir string, stdin io.Reader, stdout, stderr io
 
 	// In an interactive terminal, automatically enter the management menu after setup succeeds,
 	// passing the buffered reader so any pre-buffered input bytes are preserved.
-	if deps.IsInteractive(stdin, stdout) {
+	if enterMenu && deps.IsInteractive(stdin, stdout) {
 		fmt.Fprintln(stdout)
 		return deps.RunMenu([]string{"--config", cfgPath, "--out", outDir}, reader, stdout, stderr)
 	}
 	return nil
+}
+
+func promptExistingConfigChoice(r *bufio.Reader, w io.Writer, cfgPath string) (bool, error) {
+	fmt.Fprintf(w, "检测到已有配置文件 %s：\n", cfgPath)
+	fmt.Fprintln(w, "  1. 保留现有配置并进入管理菜单（默认，回车）")
+	fmt.Fprintf(w, "  2. 重新运行安装向导（原配置备份至 %s.bak）\n", cfgPath)
+	for {
+		fmt.Fprint(w, "请选择 [1]: ")
+		val, ok, err := readLine(r)
+		if err != nil {
+			return false, err
+		}
+		if !ok || val == "" || val == "1" {
+			return false, nil
+		}
+		if val == "2" {
+			return true, nil
+		}
+		fmt.Fprintln(w, "无效选项，请输入 1 或 2（回车默认 1）。")
+	}
+}
+
+func backupAndReplaceConfig(cfgPath string, cfg *config.Config) error {
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		return err
+	}
+	if raw, err := os.ReadFile(cfgPath); err == nil {
+		bakPath := cfgPath + ".bak"
+		tmp, err := os.CreateTemp(filepath.Dir(bakPath), ".config-bak-*")
+		if err != nil {
+			return err
+		}
+		tmpName := tmp.Name()
+		cleanup := func() { _ = os.Remove(tmpName) }
+		if _, err := tmp.Write(raw); err != nil {
+			_ = tmp.Close()
+			cleanup()
+			return err
+		}
+		if err := tmp.Chmod(0o600); err != nil {
+			_ = tmp.Close()
+			cleanup()
+			return err
+		}
+		if err := tmp.Sync(); err != nil {
+			_ = tmp.Close()
+			cleanup()
+			return err
+		}
+		if err := tmp.Close(); err != nil {
+			cleanup()
+			return err
+		}
+		if err := os.Rename(tmpName, bakPath); err != nil {
+			cleanup()
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return config.Save(cfgPath, cfg)
 }
 
 func saveConfigNoClobber(cfgPath string, cfg *config.Config) error {
@@ -339,6 +438,44 @@ func promptDomain(r *bufio.Reader, w io.Writer) (string, bool, error) {
 			return strings.ToLower(strings.TrimSpace(val)), true, nil
 		}
 		fmt.Fprintln(w, "域名格式无效，请输入合法 ASCII 域名（每段 1-63 位字母/数字/连字符，首尾不能为连字符）。")
+	}
+}
+
+func parseDomainAndPort(raw string) (domain string, port int, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", 0, false
+	}
+	if strings.Contains(s, ":") {
+		idx := strings.LastIndex(s, ":")
+		d := strings.ToLower(strings.TrimSpace(s[:idx]))
+		pStr := strings.TrimSpace(s[idx+1:])
+		if !isValidSetupDomain(d) {
+			return "", 0, false
+		}
+		p, err := strconv.Atoi(pStr)
+		if err != nil || p < 1 || p > 65535 {
+			return "", 0, false
+		}
+		return d, p, true
+	}
+	if !isValidSetupDomain(s) {
+		return "", 0, false
+	}
+	return strings.ToLower(s), 0, true
+}
+
+func promptDomainOrPort(r *bufio.Reader, w io.Writer) (string, int, bool, error) {
+	for {
+		fmt.Fprint(w, "请输入服务器域名或 域名:端口（例如 example.com 或 example.com:8443）: ")
+		val, ok, err := readLine(r)
+		if err != nil || !ok {
+			return "", 0, false, err
+		}
+		if d, p, valid := parseDomainAndPort(val); valid {
+			return d, p, true, nil
+		}
+		fmt.Fprintln(w, "域名或端口格式无效，请输入合法 ASCII 域名或 域名:1-65535。")
 	}
 }
 
@@ -472,6 +609,16 @@ func promptConfirm(r *bufio.Reader, w io.Writer, label string) (bool, error) {
 	}
 	v := strings.ToLower(strings.TrimSpace(val))
 	return v == "y" || v == "yes", nil
+}
+
+func promptConfirmDefaultYes(r *bufio.Reader, w io.Writer, label string) (bool, error) {
+	fmt.Fprint(w, label)
+	val, ok, err := readLine(r)
+	if err != nil || !ok {
+		return false, err
+	}
+	v := strings.ToLower(strings.TrimSpace(val))
+	return v == "" || v == "y" || v == "yes", nil
 }
 
 func certModeLabel(mode string) string {

@@ -114,7 +114,7 @@ func TestBareTrewBehaviorTTYAndNonTTY(t *testing.T) {
 			t.Fatalf("bare trew TTY with unapplied config failed: %v", err)
 		}
 		out := stdout.String()
-		if !strings.Contains(out, "尚未完成应用") || !strings.Contains(out, "trew Server | 服务端") {
+		if !strings.Contains(out, "尚未完成应用") || !strings.Contains(out, "============SERVER==============") {
 			t.Fatalf("expected Server menu with unapplied status, got:\n%s", out)
 		}
 	})

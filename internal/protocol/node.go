@@ -2,8 +2,10 @@
 package protocol
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -48,6 +50,7 @@ type Node struct {
 	Extra         string `json:"extra,omitempty"`
 	ServiceName   string `json:"service_name,omitempty"`
 	Fingerprint   string `json:"fingerprint,omitempty"`
+	ECHConfigList string `json:"ech_config_list,omitempty"`
 	PublicKey     string `json:"public_key,omitempty"`
 	ShortID       string `json:"short_id,omitempty"`
 	AllowInsecure bool   `json:"allow_insecure,omitempty"`
@@ -78,11 +81,34 @@ func (n *Node) Normalize() {
 	n.ServiceName = strings.TrimSpace(n.ServiceName)
 	n.Flow = strings.TrimSpace(n.Flow)
 	n.Fingerprint = strings.TrimSpace(n.Fingerprint)
+	n.ECHConfigList = strings.TrimSpace(n.ECHConfigList)
 	n.PublicKey = strings.TrimSpace(n.PublicKey)
 	n.ShortID = strings.TrimSpace(n.ShortID)
 	if n.Protocol == ProtocolVMess {
 		n.AlterID = 0
 	}
+}
+
+// ParseExtraObject validates that raw (when non-empty) is a single JSON object
+// and returns its decoded map representation.
+func ParseExtraObject(raw string) (map[string]any, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(s))
+	var val any
+	if err := dec.Decode(&val); err != nil {
+		return nil, fmt.Errorf("invalid extra JSON object: %w", err)
+	}
+	obj, ok := val.(map[string]any)
+	if !ok || obj == nil {
+		return nil, errors.New("extra must be a single JSON object")
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("extra must contain only a single JSON object")
+	}
+	return obj, nil
 }
 
 // Validate checks required fields for the node's protocol, transport, and security layer.
@@ -135,6 +161,11 @@ func (n *Node) Validate() error {
 		}
 	default:
 		return fmt.Errorf("unsupported security %q", n.Security)
+	}
+	if n.Extra != "" {
+		if _, err := ParseExtraObject(n.Extra); err != nil {
+			return err
+		}
 	}
 	return nil
 }

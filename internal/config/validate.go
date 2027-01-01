@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/stuinx/trew/internal/protocol"
 )
 
 // Validate verifies structural invariants across Server or Client configuration.
@@ -101,6 +103,11 @@ func (s *ServerConfig) validate() error {
 			p := strings.TrimSpace(in.Path)
 			if p == "" || !strings.HasPrefix(p, "/") {
 				return fmt.Errorf("inbound %q requires path starting with '/'", in.ID)
+			}
+			if in.Protocol == InboundVLESSXHTTP && strings.TrimSpace(in.Extra) != "" {
+				if _, err := protocol.ParseExtraObject(in.Extra); err != nil {
+					return fmt.Errorf("inbound %q: %w", in.ID, err)
+				}
 			}
 			host := strings.ToLower(strings.TrimSpace(in.Host))
 			if host == "" {

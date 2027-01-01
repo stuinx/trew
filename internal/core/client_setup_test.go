@@ -32,9 +32,8 @@ func TestClientSetupAndMenu(t *testing.T) {
 	}
 
 	out.Reset()
-	// The first 2 lists nodes. The second action must read the following buffered
-	// pathname, then 5 followed by n declines live network takeover.
-	if err := RunSetup(args, strings.NewReader(input+"y\n2\n3\n"+nodes+"\n5\nn\n0\n"), &out, &out); err != nil {
+	// 2 lists nodes -> 0 returns; 2 -> 1 batch imports nodes; 5 followed by n declines live network takeover; 0 exits.
+	if err := RunSetup(args, strings.NewReader(input+"y\n2\n0\n2\n1\n"+nodes+"\n5\nn\n0\n"), &out, &out); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := config.Load(cfgPath)
@@ -45,12 +44,12 @@ func TestClientSetupAndMenu(t *testing.T) {
 		t.Fatal("expected Client configuration with the normalized LAN and both nodes")
 	}
 	shown := out.String()
-	if !strings.Contains(shown, "trew Client | 客户端") ||
+	if !strings.Contains(shown, clientMenuBanner) ||
 		!strings.Contains(shown, "客户端节点（1 个）") ||
 		!strings.Contains(shown, "确认接管") ||
 		strings.Contains(shown, "trew-nginx") ||
 		strings.Contains(shown, credential) {
-		t.Fatal("Client menu did not display the expected role and redacted status")
+		t.Fatalf("Client menu did not display the expected role and redacted status:\n%s", shown)
 	}
 	for _, name := range []string{"current", sys.TakeoverUndoFilename} {
 		if _, err := os.Stat(filepath.Join(outDir, name)); !os.IsNotExist(err) {

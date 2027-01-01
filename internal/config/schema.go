@@ -75,6 +75,8 @@ type Inbound struct {
 	Protocol      string `json:"protocol"`
 	UUID          string `json:"uuid"`
 	Path          string `json:"path,omitempty"`
+	Mode          string `json:"mode,omitempty"`
+	Extra         string `json:"extra,omitempty"`
 	Host          string `json:"host,omitempty"`
 	SNI           string `json:"sni,omitempty"`
 	ListenPort    int    `json:"listen_port,omitempty"`
