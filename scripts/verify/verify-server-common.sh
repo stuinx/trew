@@ -16,7 +16,7 @@ DOMAIN_B="trew-test-b.local"
 DOMAIN_C="trew-test-c.local"
 REALITY_HOST="reality.trew-test.local"
 REALITY_DEST_PORT="18443"
-ECHO_HOST="${ECHO_HOST:-192.0.2.188}"
+ECHO_HOST="127.0.0.1"
 UPLOAD_PORT="${UPLOAD_PORT:-18080}"
 VMESS_PATH="/vmess-verify"
 XHTTP_PATH="/xhttp-verify"
@@ -27,7 +27,9 @@ PIDS=()
 HOSTS_BACKUP=""
 MASKED_NGINX=0
 CHMOD_NGINX=0
-ADDED_ECHO_IP=0
+XRAY_TEMP_PATCH_ACTIVE=0
+XRAY_TEMP_PATCH_TARGET=""
+XRAY_TEMP_PATCH_BACKUP=""
 
 usage() {
     cat <<'USAGE'
@@ -37,7 +39,6 @@ Options:
                      (env: VERIFY_PROTOCOLS, default: all)
   --dataplane-only   Run Apply A + DoH + selected dataplane protocols only (skip Apply B / rollback / drills)
                      (env: DATAPLANE_ONLY=1)
-  --echo-host IP     TEST-NET IP temporarily bound on lo for echo server (default: 192.0.2.188)
   -h, --help         Show this help
 USAGE
 }
@@ -55,15 +56,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --dataplane-only)
             DATAPLANE_ONLY=1
-            shift
-            ;;
-        --echo-host)
-            [[ $# -ge 2 ]] || { echo "error: --echo-host requires an argument" >&2; exit 2; }
-            ECHO_HOST="$2"
-            shift 2
-            ;;
-        --echo-host=*)
-            ECHO_HOST="${1#*=}"
             shift
             ;;
         -h|--help)
@@ -94,8 +86,15 @@ cleanup() {
     if [[ "$CHMOD_NGINX" -eq 1 && "$INIT_SYSTEM" == "openrc" ]]; then
         chmod +x /etc/init.d/trew-nginx 2>/dev/null || true
     fi
-    if [[ "$ADDED_ECHO_IP" -eq 1 ]]; then
-        ip addr del "${ECHO_HOST}/32" dev lo >/dev/null 2>&1 || true
+    if [[ "$XRAY_TEMP_PATCH_ACTIVE" -eq 1 && -n "$XRAY_TEMP_PATCH_BACKUP" && -f "$XRAY_TEMP_PATCH_BACKUP" && -n "$XRAY_TEMP_PATCH_TARGET" ]]; then
+        cp "$XRAY_TEMP_PATCH_BACKUP" "$XRAY_TEMP_PATCH_TARGET" 2>/dev/null || true
+        chmod 600 "$XRAY_TEMP_PATCH_TARGET" 2>/dev/null || true
+        if [[ "$INIT_SYSTEM" == "systemd" ]]; then
+            systemctl restart trew-xray >/dev/null 2>&1 || true
+        else
+            rc-service trew-xray restart >/dev/null 2>&1 || true
+        fi
+        XRAY_TEMP_PATCH_ACTIVE=0
     fi
     if [[ -n "$HOSTS_BACKUP" && -f "$HOSTS_BACKUP" ]]; then
         cp "$HOSTS_BACKUP" /etc/hosts 2>/dev/null || true
@@ -115,7 +114,7 @@ if [[ "$INIT_SYSTEM" != "systemd" && "$INIT_SYSTEM" != "openrc" ]]; then
     fail "INIT_SYSTEM must be 'systemd' or 'openrc' (got '${INIT_SYSTEM}')"
 fi
 
-for bin in "$TREW_BIN" "$XRAY_BIN" nginx unbound unbound-checkconf openssl python3 ip; do
+for bin in "$TREW_BIN" "$XRAY_BIN" nginx unbound unbound-checkconf openssl python3; do
     command -v "$bin" >/dev/null 2>&1 || fail "missing required binary: $bin"
 done
 
@@ -170,6 +169,80 @@ svc_is_active() {
         [[ "$(systemctl is-active "$svc" 2>/dev/null || true)" == "active" ]]
     else
         rc-service "$svc" status 2>/dev/null | grep -qi "started"
+    fi
+}
+
+svc_restart() {
+    local svc="$1"
+    if [[ "$INIT_SYSTEM" == "systemd" ]]; then
+        systemctl restart "$svc"
+    else
+        rc-service "$svc" restart
+    fi
+}
+
+assert_no_prod_freedom_allow() {
+    local xray_cfg="${OUT_DIR}/current/xray/config.json"
+    python3 - "$xray_cfg" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+for ob in cfg.get("outbounds", []):
+    settings = ob.get("settings") or {}
+    if "firewall" in settings or "finalRules" in settings:
+        raise SystemExit(f"production xray config unexpectedly contains freedom firewall rules: {ob.get('tag')}")
+PY
+    pass "production xray config verified free of temporary freedom firewall allow rules"
+}
+
+enable_temp_xray_echo_allow() {
+    local xray_cfg="${OUT_DIR}/current/xray/config.json"
+    assert_no_prod_freedom_allow
+    XRAY_TEMP_PATCH_TARGET="$(readlink -f "$xray_cfg")"
+    XRAY_TEMP_PATCH_BACKUP="${WORK_ROOT}/xray-config.prod.bak"
+    cp "$XRAY_TEMP_PATCH_TARGET" "$XRAY_TEMP_PATCH_BACKUP"
+    chmod 600 "$XRAY_TEMP_PATCH_BACKUP"
+
+    # Temporarily add a single narrow official Xray freedom firewall allow rule
+    # strictly for TCP 127.0.0.1/32:<UPLOAD_PORT> on this isolated test release only.
+    python3 - "$XRAY_TEMP_PATCH_TARGET" "$UPLOAD_PORT" <<'PY'
+import json, sys
+path, port = sys.argv[1], str(sys.argv[2])
+cfg = json.load(open(path))
+patched = False
+for ob in cfg.get("outbounds", []):
+    if ob.get("protocol") == "freedom" and ob.get("tag") == "direct":
+        settings = ob.setdefault("settings", {})
+        settings["firewall"] = [{
+            "action": "allow",
+            "network": "tcp",
+            "ip": ["127.0.0.1/32"],
+            "port": port,
+        }]
+        patched = True
+        break
+if not patched:
+    raise SystemExit("direct freedom outbound not found in xray config")
+with open(path, "w") as f:
+    json.dump(cfg, f, indent=2)
+PY
+    chmod 600 "$XRAY_TEMP_PATCH_TARGET"
+    XRAY_TEMP_PATCH_ACTIVE=1
+    "$XRAY_BIN" run -test -config "$XRAY_TEMP_PATCH_TARGET" >/dev/null 2>&1 || fail "temporary freedom allow xray config failed xray run -test"
+    svc_restart trew-xray
+    sleep 0.4
+    svc_is_active trew-xray || fail "trew-xray failed to restart with temporary echo allow rule"
+}
+
+restore_xray_echo_allow() {
+    if [[ "$XRAY_TEMP_PATCH_ACTIVE" -eq 1 ]]; then
+        cp "$XRAY_TEMP_PATCH_BACKUP" "$XRAY_TEMP_PATCH_TARGET"
+        chmod 600 "$XRAY_TEMP_PATCH_TARGET"
+        rm -f "$XRAY_TEMP_PATCH_BACKUP"
+        XRAY_TEMP_PATCH_ACTIVE=0
+        svc_restart trew-xray
+        sleep 0.4
+        svc_is_active trew-xray || fail "trew-xray failed to restart after restoring production config"
+        assert_no_prod_freedom_allow
     fi
 }
 
@@ -330,12 +403,6 @@ class H(http.server.BaseHTTPRequestHandler):
 
 http.server.ThreadingHTTPServer((bind_host, port), H).serve_forever()
 PY
-    # Bind temporary RFC 5737 TEST-NET-1 address on lo so Xray freedom default loopback
-    # protection remains intact while isolated test traffic reaches the local echo server.
-    if ! ip -4 addr show dev lo | grep -qw "${ECHO_HOST}/32"; then
-        ip addr add "${ECHO_HOST}/32" dev lo
-        ADDED_ECHO_IP=1
-    fi
     python3 "${WORK_ROOT}/helpers/upload_srv.py" "$ECHO_HOST" "$UPLOAD_PORT" &
     PIDS+=("$!")
     sleep 0.5
@@ -425,11 +492,13 @@ verify_xray_dataplane() {
         log "Skipping Xray dataplane checks (--protocols none)"
         return 0
     fi
-    log "Running Xray dataplane protocols=[${SELECTED_PROTOCOLS}] against echo ${ECHO_HOST}:${UPLOAD_PORT} ..."
+    log "Running Xray dataplane protocols=[${SELECTED_PROTOCOLS}] against echo ${ECHO_HOST}:${UPLOAD_PORT} (with temporary narrow freedom allow tcp 127.0.0.1/32:${UPLOAD_PORT}) ..."
+    enable_temp_xray_echo_allow
     # Runs real Xray 26.12.22+ clients (flat VLESS/VMess settings, pinnedPeerCertSha256,
     # REALITY password + xtls-rprx-vision flow) with client `xray run -test`, redacted diagnostics,
     # per-protocol independent selection & PASS, and incremental chunk arrival verification for xhttp.
-    python3 - "$CFG_PATH" "$XRAY_BIN" "$WORK_ROOT" "$domain" "$REALITY_HOST" "$ECHO_HOST" "$UPLOAD_PORT" "$SELECTED_PROTOCOLS" <<'PY'
+    local py_rc=0
+    python3 - "$CFG_PATH" "$XRAY_BIN" "$WORK_ROOT" "$domain" "$REALITY_HOST" "$ECHO_HOST" "$UPLOAD_PORT" "$SELECTED_PROTOCOLS" <<'PY' || py_rc=$?
 import hashlib, json, os, socket, ssl, struct, subprocess, sys, time
 
 cfg_path, xray_bin, work_root, domain, reality_host, echo_host, upload_port, selected_csv = (
@@ -716,6 +785,8 @@ finally:
         except Exception:
             pass
 PY
+    restore_xray_echo_allow
+    return "$py_rc"
 }
 
 json_domain() {
@@ -767,6 +838,7 @@ REL_B="$(readlink "${OUT_DIR}/current")"
 [[ "$(json_domain "${OUT_DIR}/applied-config.json")" == "$DOMAIN_B" ]] || fail "applied-config.json mismatch after B"
 assert_services_running
 verify_doh "$DOMAIN_B"
+assert_no_prod_freedom_allow
 pass "Apply B succeeded (.prev=${DOMAIN_A}, active=${DOMAIN_B})"
 
 # Step 4: Rollback A (desired == A, applied-config.json == A, .prev == B).
@@ -778,6 +850,7 @@ REL_RB="$(readlink "${OUT_DIR}/current")"
 [[ "$(json_domain "${CFG_PATH}.prev")" == "$DOMAIN_B" ]] || fail ".prev not updated to B after rollback"
 assert_services_running
 verify_doh "$DOMAIN_A"
+assert_no_prod_freedom_allow
 pass "Rollback A succeeded (desired=${DOMAIN_A}, active=${DOMAIN_A}, .prev=${DOMAIN_B})"
 
 # Step 5: Fault recovery drill 1 — offline validation failure (bad cert path -> nginx -t fails).

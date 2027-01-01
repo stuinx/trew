@@ -54,13 +54,16 @@ apparmor_parser -r /etc/apparmor.d/usr.sbin.unbound
 trew server apparmor check --out /var/lib/trew
 ```
 
-## Per-Protocol Independent Selection & TEST-NET Echo (`192.0.2.188`)
+## Per-Protocol Independent Selection & Narrow Temporary Freedom Allow
 
-Xray 26.12.22+ `freedom` outbound blocks loopback destinations (`127.0.0.1`) by default.
-To keep that protection intact during verification, `verify-server-common.sh` temporarily adds
-`192.0.2.188/32` (RFC 5737 TEST-NET-1, overridable via `--echo-host` / `ECHO_HOST`) onto `lo`,
-binds the local echo/upload test server exclusively to `192.0.2.188:18080`, and removes the
-temporary address in the `EXIT/INT/TERM` `trap` handler.
+Xray 26.12.22+ `freedom` outbound blocks loopback and reserved ranges (including TEST-NET) by default.
+To keep production configs strictly protected while verifying local echo/upload dataplane traffic:
+- Production `trew apply` never emits any `freedom` `firewall` allow rule.
+- During `verify_xray_dataplane` only, `verify-server-common.sh` backs up the current release's
+  `xray/config.json`, adds a single narrow official `freedom` `firewall` allow rule for
+  `tcp 127.0.0.1/32:18080`, runs the selected protocol probes, and immediately restores the
+  production `xray/config.json` (also guarded by the `EXIT/INT/TERM` `trap`) before asserting
+  that the production config contains zero `firewall` allow rules.
 
 Both entrypoint scripts forward CLI flags to `verify-server-common.sh`:
 

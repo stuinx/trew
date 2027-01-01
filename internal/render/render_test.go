@@ -278,10 +278,10 @@ func TestRenderServerDecoyFileMode(t *testing.T) {
 	t.Fatalf("missing %s", DecoyIndexPath)
 }
 
-func TestRenderServerXHTTPOfficialH2CGrpcPass(t *testing.T) {
+func TestRenderServerXHTTPStreamingHTTP11(t *testing.T) {
 	cfg := config.DefaultServerConfig(config.PresetFull)
 	cfg.Server.Domain = "vpn.trew-test.local"
-	cfg.Server.Inbounds[0].Path = "/xhttp-h2c"
+	cfg.Server.Inbounds[0].Path = "/xhttp-verify"
 	cfg.Server.Inbounds = append(cfg.Server.Inbounds,
 		config.Inbound{
 			ID:       "vmess-same",
@@ -314,36 +314,35 @@ func TestRenderServerXHTTPOfficialH2CGrpcPass(t *testing.T) {
 	}
 
 	nginx := byPath[NginxServerPath]
-	idx := strings.Index(nginx, "location /xhttp-h2c {")
-	if idx < 0 {
+	locIdx := strings.Index(nginx, "location /xhttp-verify {")
+	if locIdx < 0 {
 		t.Fatalf("missing XHTTP location block:\n%s", nginx)
 	}
-	end := strings.Index(nginx[idx:], "}")
-	xhttpBlock := nginx[idx : idx+end+1]
+	end := strings.Index(nginx[locIdx:], "}")
+	xhttpBlock := nginx[locIdx : locIdx+end+1]
 	for _, want := range []string{
-		"grpc_pass grpc://127.0.0.1:10080;",
-		"grpc_set_header Host $host;",
+		"proxy_pass http://127.0.0.1:10080;",
+		"proxy_http_version 1.1;",
+		"proxy_set_header Host $host;",
 		"client_max_body_size 0;",
-		"grpc_buffer_size 16k;",
-		"grpc_read_timeout 600s;",
-		"grpc_send_timeout 600s;",
-		"client_body_timeout 600s;",
+		"proxy_buffering off;",
+		"proxy_request_buffering off;",
+		"proxy_read_timeout 600s;",
+		"proxy_send_timeout 600s;",
 	} {
 		if !strings.Contains(xhttpBlock, want) {
 			t.Fatalf("XHTTP nginx block missing %q:\n%s", want, xhttpBlock)
 		}
 	}
-	for _, forbidden := range []string{"proxy_pass", "proxy_http_version 1.1"} {
-		if strings.Contains(xhttpBlock, forbidden) {
-			t.Fatalf("XHTTP nginx block should use h2c grpc_pass, not %q:\n%s", forbidden, xhttpBlock)
-		}
+	if strings.Contains(xhttpBlock, "grpc_pass") {
+		t.Fatalf("XHTTP nginx block must use verified HTTP/1.1 streaming proxy_pass, not grpc_pass:\n%s", xhttpBlock)
 	}
 
-	if !strings.Contains(nginx, "location /vmess-ws {") || !strings.Contains(nginx, `proxy_set_header Upgrade $http_upgrade;`) {
-		t.Fatalf("VMess-WS location missing websocket proxy_pass:\n%s", nginx)
-	}
-
+	// Production Xray freedom outbound must never embed a loopback allow rule.
 	xray := byPath[XrayServerPath]
+	if strings.Contains(xray, `"firewall"`) || strings.Contains(xray, "127.0.0.1/32") {
+		t.Fatalf("production Xray config must not contain freedom firewall allow rules:\n%s", xray)
+	}
 	for _, want := range []string{`"acceptProxyProtocol": true`, `"flow": "xtls-rprx-vision"`, `"xver": 0`} {
 		if !strings.Contains(xray, want) {
 			t.Fatalf("Xray config missing REALITY setting %s:\n%s", want, xray)
