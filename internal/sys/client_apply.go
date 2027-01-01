@@ -230,6 +230,11 @@ func ApplyClient(cfg *config.Config, cfgPath, outDir, rulesDir string, runner Ru
 		}
 	}
 
+	// Enable active Client services on boot only after all services started cleanly.
+	if err := enableServices(ctx, rep.InitSystem, services, runner); err != nil {
+		return errors.Join(fmt.Errorf("enable client services on boot: %w", err), RecoverTakeover(outDir, runner))
+	}
+
 	// 7. Promote prior active config to cfgPath+".prev" and record current active config.
 	if err := recordAppliedConfig(cfgPath, outDir, cfg); err != nil {
 		return errors.Join(fmt.Errorf("save applied snapshot: %w", err), RecoverTakeover(outDir, runner))

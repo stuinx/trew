@@ -338,3 +338,89 @@ func TestClientTakeoverWatchdogTimeoutConfirmSupersedeAndCrashRecovery(t *testin
 		}
 	})
 }
+
+
+func TestApplyClientEnablesServicesOnBootAndSkipsOnFailure(t *testing.T) {
+	newOpenRCRunner := func() *mockRunner {
+		return &mockRunner{
+			files: map[string]string{
+				"/etc/os-release": "ID=alpine\nVERSION_ID=\"3.21\"\n",
+			},
+			stats: map[string]bool{
+				"/run/openrc": true,
+			},
+			bins: map[string]string{
+				"rc-service": "/sbin/rc-service",
+				"rc-update":  "/sbin/rc-update",
+			},
+		}
+	}
+
+	for _, initSys := range []string{InitSystemd, InitOpenRC} {
+		t.Run(initSys+"_success", func(t *testing.T) {
+			dir := t.TempDir()
+			outDir := filepath.Join(dir, "var")
+			cfgPath := filepath.Join(dir, "config.json")
+			cfg := makeTestClientConfig("client-boot.local")
+			if err := config.Save(cfgPath, cfg); err != nil {
+				t.Fatal(err)
+			}
+			var mr *mockRunner
+			if initSys == InitSystemd {
+				mr = newSystemdMockRunner()
+			} else {
+				mr = newOpenRCRunner()
+			}
+			if err := ApplyClient(cfg, cfgPath, outDir, "", mr); err != nil {
+				t.Fatalf("ApplyClient (%s): %v", initSys, err)
+			}
+			for _, svc := range []string{ServiceXray, ServiceMosdns, ServiceDNS} {
+				want := "systemctl enable " + svc
+				if initSys == InitOpenRC {
+					want = "rc-update add " + svc + " default"
+				}
+				found := false
+				for _, c := range mr.calls {
+					if c == want {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected client boot-enable call %q (%s), calls=%v", want, initSys, mr.calls)
+				}
+			}
+		})
+
+		t.Run(initSys+"_start_failure_skips_enable", func(t *testing.T) {
+			dir := t.TempDir()
+			outDir := filepath.Join(dir, "var")
+			cfgPath := filepath.Join(dir, "config.json")
+			cfg := makeTestClientConfig("client-boot-fail.local")
+			if err := config.Save(cfgPath, cfg); err != nil {
+				t.Fatal(err)
+			}
+			var mr *mockRunner
+			if initSys == InitSystemd {
+				mr = newSystemdMockRunner()
+			} else {
+				mr = newOpenRCRunner()
+			}
+			mr.runFunc = func(name string, args ...string) (string, error) {
+				if (name == "systemctl" && len(args) == 2 && args[0] == "restart" && args[1] == ServiceDNS) ||
+					(name == "rc-service" && len(args) == 2 && args[0] == ServiceDNS && args[1] == "restart") {
+					return "dns failed", errors.New("exit status 1")
+				}
+				return "", nil
+			}
+			if err := ApplyClient(cfg, cfgPath, outDir, "", mr); err == nil {
+				t.Fatalf("expected ApplyClient (%s) to fail on dns start failure", initSys)
+			}
+			for _, c := range mr.calls {
+				if strings.HasPrefix(c, "systemctl enable ") || strings.HasPrefix(c, "rc-update add ") {
+					t.Fatalf("failed client apply (%s) must not enable services on boot, saw %q", initSys, c)
+				}
+			}
+		})
+	}
+}

@@ -216,6 +216,13 @@ func applyServer(ctx context.Context, cfg *config.Config, cfgPath, outDir string
 		}
 	}
 
+	// Enable active services on boot only after all services started cleanly so
+	// a failed apply that rolls back never leaves newly added services enabled.
+	if err := enableServices(ctx, rep.InitSystem, services, runner); err != nil {
+		recErr := recoverRelease(rep.InitSystem, currentLink, prevTarget, stageDir, started, "", prevServices, runner)
+		return joinRecoveryError("enable services on boot failed", err, recErr)
+	}
+
 	// 6. Synchronize ACME certificate renewal timer/cron (enabled only in ACME modes).
 	prevACME := isACMECertMode(prevActiveCfg)
 	curACME := isACMECertMode(cfg)

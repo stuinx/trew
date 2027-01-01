@@ -1086,3 +1086,139 @@ func TestApplyServerACMERenewScheduleSystemdAndOpenRC(t *testing.T) {
 	t.Run("systemd", func(t *testing.T) { runCase(t, InitSystemd) })
 	t.Run("openrc", func(t *testing.T) { runCase(t, InitOpenRC) })
 }
+
+
+func TestApplyServerEnablesServicesOnBootSystemdAndOpenRC(t *testing.T) {
+	newOpenRCRunner := func() *mockRunner {
+		return &mockRunner{
+			files: map[string]string{
+				"/etc/os-release": "ID=alpine\nVERSION_ID=\"3.21\"\n",
+			},
+			stats: map[string]bool{
+				"/run/openrc": true,
+			},
+			bins: map[string]string{
+				"rc-service": "/sbin/rc-service",
+				"rc-update":  "/sbin/rc-update",
+			},
+		}
+	}
+
+	for _, initSys := range []string{InitSystemd, InitOpenRC} {
+		t.Run(initSys+"_success", func(t *testing.T) {
+			tmp := t.TempDir()
+			outDir := filepath.Join(tmp, "var")
+			cfgPath := filepath.Join(tmp, "config.json")
+			cfg := config.DefaultServerConfig(config.PresetFull)
+			cfg.Server.Domain = "boot-enable.local"
+			cfg.Server.Cert.Mode = config.CertSelfSigned
+			if err := config.Save(cfgPath, cfg); err != nil {
+				t.Fatal(err)
+			}
+			var mr *mockRunner
+			if initSys == InitSystemd {
+				mr = newSystemdMockRunner()
+			} else {
+				mr = newOpenRCRunner()
+			}
+			if err := ApplyServer(cfg, cfgPath, outDir, mr); err != nil {
+				t.Fatalf("ApplyServer (%s): %v", initSys, err)
+			}
+
+			expectedSvcs := []string{ServiceUnbound, ServiceDoH, ServiceXray, ServiceNginx}
+			for _, svc := range expectedSvcs {
+				want := "systemctl enable " + svc
+				if initSys == InitOpenRC {
+					want = "rc-update add " + svc + " default"
+				}
+				found := false
+				for _, c := range mr.calls {
+					if c == want {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected boot-enable call %q for %s, calls=%v", want, initSys, mr.calls)
+				}
+			}
+		})
+
+		t.Run(initSys+"_start_failure_does_not_enable", func(t *testing.T) {
+			tmp := t.TempDir()
+			outDir := filepath.Join(tmp, "var")
+			cfgPath := filepath.Join(tmp, "config.json")
+			cfg := config.DefaultServerConfig(config.PresetFull)
+			cfg.Server.Domain = "boot-rollback.local"
+			cfg.Server.Cert.Mode = config.CertSelfSigned
+			if err := config.Save(cfgPath, cfg); err != nil {
+				t.Fatal(err)
+			}
+			var mr *mockRunner
+			if initSys == InitSystemd {
+				mr = newSystemdMockRunner()
+			} else {
+				mr = newOpenRCRunner()
+			}
+			mr.runFunc = func(name string, args ...string) (string, error) {
+				if (name == "systemctl" && len(args) == 2 && args[0] == "restart" && args[1] == ServiceNginx) ||
+					(name == "rc-service" && len(args) == 2 && args[0] == ServiceNginx && args[1] == "restart") {
+					return "nginx start failed", errors.New("exit status 1")
+				}
+				if name == "uname" {
+					return "6.1.0-debian\n", nil
+				}
+				if name == "nginx" && len(args) == 1 && args[0] == "-V" {
+					return "nginx version: nginx/1.26.0\nconfigure arguments: --with-http_v3_module\n", nil
+				}
+				return "", nil
+			}
+			if err := ApplyServer(cfg, cfgPath, outDir, mr); err == nil {
+				t.Fatalf("expected ApplyServer (%s) to fail on nginx start failure", initSys)
+			}
+			for _, c := range mr.calls {
+				if strings.HasPrefix(c, "systemctl enable ") || strings.HasPrefix(c, "rc-update add ") {
+					t.Fatalf("failed apply rollback (%s) must not enable services on boot, saw %q", initSys, c)
+				}
+			}
+		})
+
+		t.Run(initSys+"_enable_failure_propagates_and_rolls_back", func(t *testing.T) {
+			tmp := t.TempDir()
+			outDir := filepath.Join(tmp, "var")
+			cfgPath := filepath.Join(tmp, "config.json")
+			cfg := config.DefaultServerConfig(config.PresetFull)
+			cfg.Server.Domain = "boot-enable-err.local"
+			cfg.Server.Cert.Mode = config.CertSelfSigned
+			if err := config.Save(cfgPath, cfg); err != nil {
+				t.Fatal(err)
+			}
+			var mr *mockRunner
+			if initSys == InitSystemd {
+				mr = newSystemdMockRunner()
+			} else {
+				mr = newOpenRCRunner()
+			}
+			mr.runFunc = func(name string, args ...string) (string, error) {
+				if (name == "systemctl" && len(args) == 2 && args[0] == "enable" && args[1] == ServiceNginx) ||
+					(name == "rc-update" && len(args) == 3 && args[0] == "add" && args[1] == ServiceNginx) {
+					return "enable denied", errors.New("exit status 1")
+				}
+				if name == "uname" {
+					return "6.1.0-debian\n", nil
+				}
+				if name == "nginx" && len(args) == 1 && args[0] == "-V" {
+					return "nginx version: nginx/1.26.0\nconfigure arguments: --with-http_v3_module\n", nil
+				}
+				return "", nil
+			}
+			err := ApplyServer(cfg, cfgPath, outDir, mr)
+			if err == nil || !strings.Contains(err.Error(), "enable services on boot failed") {
+				t.Fatalf("expected enable failure error for %s, got %v", initSys, err)
+			}
+			if _, statErr := os.Stat(filepath.Join(outDir, AppliedConfigFilename)); !os.IsNotExist(statErr) {
+				t.Fatalf("applied-config.json must not be committed when enable fails (%s)", initSys)
+			}
+		})
+	}
+}

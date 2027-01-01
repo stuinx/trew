@@ -75,6 +75,25 @@ func installServices(ctx context.Context, initSystem, outDir, stageDir string, s
 	return nil
 }
 
+
+func enableServices(ctx context.Context, initSystem string, services []string, runner Runner) error {
+	for _, service := range services {
+		switch initSystem {
+		case InitSystemd:
+			if out, err := runner.Run(ctx, "systemctl", "enable", service); err != nil {
+				return fmt.Errorf("enable %s: %w (%s)", service, err, strings.TrimSpace(out))
+			}
+		case InitOpenRC:
+			if out, err := runner.Run(ctx, "rc-update", "add", service, "default"); err != nil {
+				return fmt.Errorf("rc-update add %s default: %w (%s)", service, err, strings.TrimSpace(out))
+			}
+		default:
+			return fmt.Errorf("unsupported init system %q", initSystem)
+		}
+	}
+	return nil
+}
+
 func syncUnbound(ctx context.Context, stageDir string, runner Runner) error {
 	return installFile(ctx, filepath.Join(stageDir, render.UnboundServerPath), unboundRuntimeConfig, "0644", runner)
 }
