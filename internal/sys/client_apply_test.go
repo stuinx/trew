@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -422,5 +423,215 @@ func TestApplyClientEnablesServicesOnBootAndSkipsOnFailure(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+
+func TestApplyClientReturnsPendingTakeoverErrorWithoutOverwritingUndo(t *testing.T) {
+	dir := t.TempDir()
+	outDir := filepath.Join(dir, "var")
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a corrupted takeover-undo.json so CheckPendingTakeover fails.
+	undoPath := filepath.Join(outDir, TakeoverUndoFilename)
+	origContent := []byte("{corrupted-pending-undo")
+	if err := os.WriteFile(undoPath, origContent, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := makeTestClientConfig("new.trew-test.local")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mr := newSystemdMockRunner()
+	err := ApplyClient(cfg, cfgPath, outDir, "", mr)
+	if err == nil || !strings.Contains(err.Error(), "pending takeover recovery failed") {
+		t.Fatalf("expected pending takeover recovery error, got %v", err)
+	}
+	got, rerr := os.ReadFile(undoPath)
+	if rerr != nil {
+		t.Fatalf("original takeover-undo.json should still exist: %v", rerr)
+	}
+	if string(got) != string(origContent) {
+		t.Fatalf("ApplyClient overwrote original takeover-undo.json: got %q, want %q", string(got), string(origContent))
+	}
+}
+
+func TestApplyClientArmsWatchdogBeforeSwitchAndAbortsOnFailure(t *testing.T) {
+	t.Run("arm_failure_aborts_and_reclaims_journal", func(t *testing.T) {
+		dir := t.TempDir()
+		outDir := filepath.Join(dir, "var")
+		cfgPath := filepath.Join(dir, "config.json")
+		oldRelease := filepath.Join(outDir, "releases", "old-client")
+		if err := os.MkdirAll(oldRelease, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		currentLink := filepath.Join(outDir, "current")
+		if err := os.Symlink(oldRelease, currentLink); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := makeTestClientConfig("arm-fail.trew-test.local")
+		if err := config.Save(cfgPath, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		origArm := armTakeoverWatchdogFn
+		t.Cleanup(func() { armTakeoverWatchdogFn = origArm })
+		armTakeoverWatchdogFn = func(ctx context.Context, initSystem, outDir string, undo *TakeoverUndo, runner Runner) error {
+			// Verify undo journal was already persisted before arming.
+			if _, err := os.Stat(filepath.Join(outDir, TakeoverUndoFilename)); err != nil {
+				t.Errorf("expected undo journal on disk when arming watchdog: %v", err)
+			}
+			return errors.New("systemd-run unavailable")
+		}
+
+		mr := newSystemdMockRunner()
+		err := ApplyClient(cfg, cfgPath, outDir, "", mr)
+		if err == nil || !strings.Contains(err.Error(), "arm takeover watchdog") {
+			t.Fatalf("expected arm takeover watchdog error, got %v", err)
+		}
+		if got, _ := os.Readlink(currentLink); got != oldRelease {
+			t.Fatalf("current symlink must not switch when arm fails: got %q, want %q", got, oldRelease)
+		}
+		if _, err := os.Stat(filepath.Join(outDir, TakeoverUndoFilename)); !os.IsNotExist(err) {
+			t.Fatalf("expected this round's undo journal to be reclaimed on arm failure, stat err=%v", err)
+		}
+		for _, c := range mr.calls {
+			if strings.HasPrefix(c, "systemctl restart ") || strings.HasPrefix(c, "systemctl enable ") {
+				t.Fatalf("must not restart or enable services when watchdog arming fails, saw %q", c)
+			}
+		}
+	})
+
+	t.Run("arm_runs_before_symlink_switch_and_service_restart", func(t *testing.T) {
+		dir := t.TempDir()
+		outDir := filepath.Join(dir, "var")
+		cfgPath := filepath.Join(dir, "config.json")
+		oldRelease := filepath.Join(outDir, "releases", "old-client")
+		if err := os.MkdirAll(oldRelease, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		currentLink := filepath.Join(outDir, "current")
+		if err := os.Symlink(oldRelease, currentLink); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := makeTestClientConfig("arm-order.trew-test.local")
+		if err := config.Save(cfgPath, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		mr := newSystemdMockRunner()
+		armChecked := false
+		origArm := armTakeoverWatchdogFn
+		t.Cleanup(func() { armTakeoverWatchdogFn = origArm })
+		armTakeoverWatchdogFn = func(ctx context.Context, initSystem, outDir string, undo *TakeoverUndo, runner Runner) error {
+			armChecked = true
+			if got, _ := os.Readlink(currentLink); got != oldRelease {
+				t.Errorf("current symlink switched before watchdog was armed: got %q, want %q", got, oldRelease)
+			}
+			mr.mu.Lock()
+			defer mr.mu.Unlock()
+			for _, c := range mr.calls {
+				if strings.HasPrefix(c, "systemctl restart ") {
+					t.Errorf("service restarted before watchdog was armed: %q", c)
+				}
+			}
+			return nil
+		}
+
+		if err := ApplyClient(cfg, cfgPath, outDir, "", mr); err != nil {
+			t.Fatalf("ApplyClient failed: %v", err)
+		}
+		if !armChecked {
+			t.Fatal("expected armTakeoverWatchdogFn to be invoked")
+		}
+	})
+}
+
+func TestClientTakeoverConfirmAndWatchdogRaceSafety(t *testing.T) {
+	origTimeout := takeoverTimeout
+	takeoverTimeout = 5 * time.Millisecond
+	t.Cleanup(func() { takeoverTimeout = origTimeout })
+
+	for iter := 0; iter < 15; iter++ {
+		dir := t.TempDir()
+		outDir := filepath.Join(dir, "var")
+		cfgPath := filepath.Join(dir, "config.json")
+		mr := newSystemdMockRunner()
+
+		cfgA := makeTestClientConfig("a.race.local")
+		if err := config.Save(cfgPath, cfgA); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyClient(cfgA, cfgPath, outDir, "", mr); err != nil {
+			t.Fatal(err)
+		}
+		if err := ConfirmTakeover(outDir); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgB := makeTestClientConfig("b.race.local")
+		if err := config.Save(cfgPath, cfgB); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyClient(cfgB, cfgPath, outDir, "", mr); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(filepath.Join(outDir, TakeoverUndoFilename))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var undo TakeoverUndo
+		if err := json.Unmarshal(raw, &undo); err != nil {
+			t.Fatal(err)
+		}
+
+		// Race ConfirmTakeover and RunTakeoverWatchdog right at the deadline.
+		time.Sleep(6 * time.Millisecond)
+		var wg sync.WaitGroup
+		var confirmErr error
+		var watchdogRecovered bool
+		var watchdogErr error
+
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			confirmErr = ConfirmTakeover(outDir)
+		}()
+		go func() {
+			defer wg.Done()
+			watchdogRecovered, watchdogErr = RunTakeoverWatchdog(context.Background(), outDir, undo.ID, mr)
+		}()
+		wg.Wait()
+
+		if watchdogErr != nil {
+			t.Fatalf("iter %d: unexpected watchdog error: %v", iter, watchdogErr)
+		}
+		appliedCfg, err := config.Load(filepath.Join(outDir, AppliedConfigFilename))
+		if err != nil {
+			t.Fatalf("iter %d: load applied-config.json: %v", iter, err)
+		}
+
+		if confirmErr == nil && watchdogRecovered {
+			t.Fatalf("iter %d: RACE VIOLATION: both ConfirmTakeover succeeded and watchdog rolled back", iter)
+		}
+		if confirmErr == nil {
+			// Confirmed transaction MUST stay on B.
+			if appliedCfg.Client.Nodes[0].Host != "b.race.local" {
+				t.Fatalf("iter %d: confirmed transaction was rolled back to %q", iter, appliedCfg.Client.Nodes[0].Host)
+			}
+		} else if watchdogRecovered {
+			// Watchdog won: state MUST be rolled back to A.
+			if appliedCfg.Client.Nodes[0].Host != "a.race.local" {
+				t.Fatalf("iter %d: watchdog reported recovery but applied host is %q", iter, appliedCfg.Client.Nodes[0].Host)
+			}
+		} else {
+			t.Fatalf("iter %d: neither confirm nor watchdog succeeded: confirmErr=%v", iter, confirmErr)
+		}
 	}
 }

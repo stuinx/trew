@@ -168,7 +168,7 @@ PYCODE
     pass "Client A applied and takeover confirmed"
 
     ip rule show | grep -q 'fwmark 0x9 lookup 109' || fail "missing ip rule fwmark 0x9 lookup 109"
-    nft -c -f "${out_dir}/current/nftables/client.nft" || fail "nft -c validation failed"
+    nft -c -f "${out_dir}/current/nftables/trew-client.nft" || fail "nft -c validation failed"
     pass "Client nftables and policy routing rule verified"
 
     if command -v dig >/dev/null 2>&1; then

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/stuinx/trew/internal/config"
@@ -104,7 +105,9 @@ func ApplyClient(cfg *config.Config, cfgPath, outDir, rulesDir string, runner Ru
 	// If an unconfirmed takeover journal from a crashed/timed-out run is already past
 	// its deadline, clean it up before starting a new apply; confirmed takeovers have no
 	// journal and never block safe retries.
-	_, _ = CheckPendingTakeover(outDir, time.Now().UTC(), runner)
+	if _, err := CheckPendingTakeover(outDir, time.Now().UTC(), runner); err != nil {
+		return fmt.Errorf("pending takeover recovery failed (refusing to overwrite %s): %w", TakeoverUndoFilename, err)
+	}
 
 	rep, _ := PreflightWithRunner(runner)
 	files, err := render.RenderClient(cfg, rulesDir)
@@ -208,9 +211,25 @@ func ApplyClient(cfg *config.Config, cfgPath, outDir, rulesDir string, runner Ru
 			}
 		}
 	}
-	if err := saveTakeoverUndo(outDir, &undo); err != nil {
+	if err := withTakeoverLock(outDir, func() error {
+		return saveTakeoverUndo(outDir, &undo)
+	}); err != nil {
 		_ = os.RemoveAll(stageDir)
 		return fmt.Errorf("persist takeover undo journal: %w", err)
+	}
+
+	// Arm the 60-second automatic recovery watchdog BEFORE stopping :53 stubs, switching
+	// the current symlink, or restarting services. If arming fails, refuse to proceed and
+	// reclaim this round's undo journal so no unprotected takeover can run.
+	if err := armTakeoverWatchdogFn(ctx, rep.InitSystem, outDir, &undo, runner); err != nil {
+		_ = withTakeoverLock(outDir, func() error {
+			if cur, lerr := loadTakeoverUndo(outDir); lerr == nil && cur.ID == undo.ID {
+				return os.Remove(filepath.Join(outDir, TakeoverUndoFilename))
+			}
+			return nil
+		})
+		_ = os.RemoveAll(stageDir)
+		return fmt.Errorf("arm takeover watchdog: %w", err)
 	}
 
 	// 4. Stop conflicting :53 stub services.
@@ -240,56 +259,78 @@ func ApplyClient(cfg *config.Config, cfgPath, outDir, rulesDir string, runner Ru
 		return errors.Join(fmt.Errorf("save applied snapshot: %w", err), RecoverTakeover(outDir, runner))
 	}
 
-	// 8. Arm the 60-second automatic recovery watchdog so an unconfirmed or disconnected
-	// takeover automatically rolls back to the pre-takeover state.
-	_ = armTakeoverWatchdogFn(ctx, rep.InitSystem, outDir, &undo, runner)
 	return nil
 }
 
-// ConfirmTakeover finalizes a pending LAN takeover by removing `<outDir>/takeover-undo.json`,
-// disarming any pending automatic recovery watchdog and unblocking subsequent safe retries.
+// withTakeoverLock serializes takeover journal mutations (confirm, watchdog recovery,
+// pending check, and manual recovery) across threads and processes via an exclusive flock
+// on `<outDir>/takeover.lock` so a confirmed transaction can never be concurrently rolled back.
+func withTakeoverLock(outDir string, fn func() error) error {
+	outDir = normalizeOutDir(outDir)
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return fmt.Errorf("prepare takeover lock dir: %w", err)
+	}
+	lockPath := filepath.Join(outDir, "takeover.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open takeover lock %s: %w", lockPath, err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("lock takeover %s: %w", lockPath, err)
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
+// ConfirmTakeover finalizes a pending LAN takeover by atomically removing `<outDir>/takeover-undo.json`
+// under the takeover lock, disarming any pending automatic recovery watchdog and unblocking safe retries.
 func ConfirmTakeover(outDir string) error {
 	outDir = normalizeOutDir(outDir)
 	undoPath := filepath.Join(outDir, TakeoverUndoFilename)
-	if _, err := os.Stat(undoPath); err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("no pending takeover undo journal at %s", undoPath)
+	return withTakeoverLock(outDir, func() error {
+		if _, err := os.Stat(undoPath); err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("no pending takeover undo journal at %s", undoPath)
+			}
+			return err
 		}
-		return err
-	}
-	return os.Remove(undoPath)
+		return os.Remove(undoPath)
+	})
 }
 
-// CheckPendingTakeover inspects `<outDir>/takeover-undo.json` and triggers RecoverTakeover
-// if an unconfirmed takeover journal has passed its deadline (e.g., after a crash or reboot).
+// CheckPendingTakeover inspects `<outDir>/takeover-undo.json` under the takeover lock and
+// triggers recovery if an unconfirmed takeover journal has passed its deadline.
 func CheckPendingTakeover(outDir string, now time.Time, runner Runner) (bool, error) {
 	outDir = normalizeOutDir(outDir)
-	undo, err := loadTakeoverUndo(outDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	deadline := undo.DeadlineAt
-	if deadline.IsZero() && !undo.CreatedAt.IsZero() {
-		deadline = undo.CreatedAt.Add(takeoverTimeout)
-	}
-	if deadline.IsZero() || now.Before(deadline) {
-		return false, nil
-	}
-	if err := RecoverTakeover(outDir, runner); err != nil {
-		return true, err
-	}
-	return true, nil
+	recovered := false
+	err := withTakeoverLock(outDir, func() error {
+		undo, err := loadTakeoverUndo(outDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		deadline := undo.DeadlineAt
+		if deadline.IsZero() && !undo.CreatedAt.IsZero() {
+			deadline = undo.CreatedAt.Add(takeoverTimeout)
+		}
+		if deadline.IsZero() || now.Before(deadline) {
+			return nil
+		}
+		recovered = true
+		return recoverTakeoverLocked(outDir, undo, runner)
+	})
+	return recovered, err
 }
 
 // RunTakeoverWatchdog waits until the takeover journal's DeadlineAt and automatically
-// executes RecoverTakeover if the journal still exists with matching expectedID.
-// Confirmed or superseded takeovers exit cleanly as a no-op.
+// executes recovery under the takeover lock if the journal still exists with matching expectedID.
+// Confirmed or superseded takeovers exit cleanly as a no-op without racing ConfirmTakeover.
 func RunTakeoverWatchdog(ctx context.Context, outDir, expectedID string, runner Runner) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -318,21 +359,25 @@ func RunTakeoverWatchdog(ctx context.Context, outDir, expectedID string, runner 
 		case <-timer.C:
 		}
 	}
-	// Re-check after deadline: if confirmed or superseded during the grace window, do nothing.
-	undo, err = loadTakeoverUndo(outDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+
+	// Re-check and recover atomically under the exclusive takeover lock so ConfirmTakeover
+	// and the watchdog can never both succeed on the same transaction.
+	recovered := false
+	err = withTakeoverLock(outDir, func() error {
+		cur, lerr := loadTakeoverUndo(outDir)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				return nil
+			}
+			return lerr
 		}
-		return false, err
-	}
-	if expectedID != "" && undo.ID != expectedID {
-		return false, nil
-	}
-	if err := RecoverTakeover(outDir, runner); err != nil {
-		return true, err
-	}
-	return true, nil
+		if expectedID != "" && cur.ID != expectedID {
+			return nil
+		}
+		recovered = true
+		return recoverTakeoverLocked(outDir, cur, runner)
+	})
+	return recovered, err
 }
 
 // RecoverTakeover executes crash/timeout/manual recovery using `<outDir>/takeover-undo.json`,
@@ -340,15 +385,22 @@ func RunTakeoverWatchdog(ctx context.Context, outDir, expectedID string, runner 
 // stubs and prior services, restoring `applied-config.json`, `config.json.prev`, and desired
 // `config.json` consistency, and removing the undo journal.
 func RecoverTakeover(outDir string, runner Runner) error {
+	outDir = normalizeOutDir(outDir)
+	return withTakeoverLock(outDir, func() error {
+		undoPath := filepath.Join(outDir, TakeoverUndoFilename)
+		undo, err := loadTakeoverUndo(outDir)
+		if err != nil {
+			return fmt.Errorf("read takeover undo journal %s: %w", undoPath, err)
+		}
+		return recoverTakeoverLocked(outDir, undo, runner)
+	})
+}
+
+func recoverTakeoverLocked(outDir string, undo *TakeoverUndo, runner Runner) error {
 	if runner == nil {
 		runner = ExecRunner{}
 	}
-	outDir = normalizeOutDir(outDir)
 	undoPath := filepath.Join(outDir, TakeoverUndoFilename)
-	undo, err := loadTakeoverUndo(outDir)
-	if err != nil {
-		return fmt.Errorf("read takeover undo journal %s: %w", undoPath, err)
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
