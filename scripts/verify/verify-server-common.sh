@@ -25,8 +25,6 @@ DATAPLANE_ONLY="${DATAPLANE_ONLY:-0}"
 
 PIDS=()
 HOSTS_BACKUP=""
-MASKED_NGINX=0
-CHMOD_NGINX=0
 XRAY_TEMP_PATCH_ACTIVE=0
 XRAY_TEMP_PATCH_TARGET=""
 XRAY_TEMP_PATCH_BACKUP=""
@@ -80,12 +78,6 @@ cleanup() {
     for pid in "${PIDS[@]:-}"; do
         kill "$pid" 2>/dev/null || true
     done
-    if [[ "$MASKED_NGINX" -eq 1 && "$INIT_SYSTEM" == "systemd" ]]; then
-        systemctl unmask trew-nginx >/dev/null 2>&1 || true
-    fi
-    if [[ "$CHMOD_NGINX" -eq 1 && "$INIT_SYSTEM" == "openrc" ]]; then
-        chmod +x /etc/init.d/trew-nginx 2>/dev/null || true
-    fi
     if [[ "$XRAY_TEMP_PATCH_ACTIVE" -eq 1 && -n "$XRAY_TEMP_PATCH_BACKUP" && -f "$XRAY_TEMP_PATCH_BACKUP" && -n "$XRAY_TEMP_PATCH_TARGET" ]]; then
         cp "$XRAY_TEMP_PATCH_BACKUP" "$XRAY_TEMP_PATCH_TARGET" 2>/dev/null || true
         chmod 600 "$XRAY_TEMP_PATCH_TARGET" 2>/dev/null || true
@@ -277,9 +269,7 @@ setup_local_helpers() {
     mkdir -p "${WORK_ROOT}/helpers"
     HOSTS_BACKUP="${WORK_ROOT}/hosts.bak"
     cp /etc/hosts "$HOSTS_BACKUP"
-    cat >> /etc/hosts <<HOSTS
-127.0.0.1 ${DOMAIN_A} ${DOMAIN_B} ${DOMAIN_C} ${REALITY_HOST}
-HOSTS
+    printf '\n127.0.0.1 %s %s %s %s\n' "$DOMAIN_A" "$DOMAIN_B" "$DOMAIN_C" "$REALITY_HOST" >> /etc/hosts
 
     # 1. Local TLS camouflage target for REALITY (ephemeral self-signed cert, never printed).
     openssl req -x509 -newkey rsa:2048 -nodes \
@@ -290,8 +280,7 @@ HOSTS
 
     cat > "${WORK_ROOT}/helpers/reality_dest.py" <<'PY'
 import http.server, ssl, sys
-bind_host = sys.argv[1]
-port = int(sys.argv[2])
+port = int(sys.argv[1])
 cert, key = sys.argv[2], sys.argv[3]
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -314,13 +303,15 @@ srv.serve_forever()
 PY
     python3 "${WORK_ROOT}/helpers/reality_dest.py" "$REALITY_DEST_PORT" \
         "${WORK_ROOT}/helpers/reality.crt" "${WORK_ROOT}/helpers/reality.key" &
-    PIDS+=("$!")
+    local reality_pid=$!
+    PIDS+=("$reality_pid")
 
     # 2. Local chunked upload & SHA-256 + incremental-arrival verification HTTP server.
     cat > "${WORK_ROOT}/helpers/upload_srv.py" <<'PY'
 import hashlib, http.server, json, sys, time
 
-port = int(sys.argv[1])
+bind_host, port_arg = sys.argv[1:3]
+port = int(port_arg)
 
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -404,8 +395,78 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer((bind_host, port), H).serve_forever()
 PY
     python3 "${WORK_ROOT}/helpers/upload_srv.py" "$ECHO_HOST" "$UPLOAD_PORT" &
-    PIDS+=("$!")
-    sleep 0.5
+    local upload_pid=$!
+    PIDS+=("$upload_pid")
+
+    # Verify both local helpers started cleanly and accept real TLS/HTTP probes.
+    python3 - "$reality_pid" "$REALITY_DEST_PORT" "${WORK_ROOT}/helpers/reality.crt" "$REALITY_HOST" \
+        "$upload_pid" "$ECHO_HOST" "$UPLOAD_PORT" <<'PY' || fail "local helpers failed readiness check"
+import http.client, os, socket, ssl, sys, time
+
+reality_pid = int(sys.argv[1])
+reality_port = int(sys.argv[2])
+reality_cert = sys.argv[3]
+reality_host = sys.argv[4]
+upload_pid = int(sys.argv[5])
+echo_host = sys.argv[6]
+upload_port = int(sys.argv[7])
+
+def is_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+ctx = ssl.create_default_context(cafile=reality_cert)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+try:
+    ctx.set_alpn_protocols(["h2", "http/1.1"])
+except (AttributeError, NotImplementedError):
+    pass
+
+deadline = time.monotonic() + 5.0
+reality_ok = False
+last_err = ""
+while time.monotonic() < deadline:
+    if not is_alive(reality_pid):
+        raise SystemExit("reality_dest.py exited before becoming ready")
+    try:
+        with socket.create_connection(("127.0.0.1", reality_port), timeout=0.5) as raw:
+            with ctx.wrap_socket(raw, server_hostname=reality_host) as tls:
+                if tls.version() != "TLSv1.3":
+                    raise RuntimeError(f"unexpected TLS version: {tls.version()}")
+                reality_ok = True
+                break
+    except Exception as exc:
+        last_err = str(exc)
+        time.sleep(0.1)
+if not reality_ok:
+    raise SystemExit(f"reality_dest.py not ready on 127.0.0.1:{reality_port}: {last_err}")
+
+deadline = time.monotonic() + 5.0
+upload_ok = False
+last_err = ""
+while time.monotonic() < deadline:
+    if not is_alive(upload_pid):
+        raise SystemExit("upload_srv.py exited before becoming ready")
+    try:
+        conn = http.client.HTTPConnection(echo_host, upload_port, timeout=0.5)
+        conn.request("GET", "/ping")
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        if resp.status == 200 and b"pong" in body:
+            upload_ok = True
+            break
+        last_err = f"HTTP {resp.status} {body!r}"
+    except Exception as exc:
+        last_err = str(exc)
+        time.sleep(0.1)
+if not upload_ok:
+    raise SystemExit(f"upload_srv.py not ready on {echo_host}:{upload_port}: {last_err}")
+PY
+    pass "local helpers ready (reality_dest TLSv1.3 on 127.0.0.1:${REALITY_DEST_PORT}, upload_srv on ${ECHO_HOST}:${UPLOAD_PORT})"
 }
 
 update_config_domain() {
@@ -445,7 +506,7 @@ verify_doh() {
     local domain="$1"
     local cert_path="${OUT_DIR}/certs/cert.pem"
     python3 - "$domain" "$cert_path" <<'PY'
-import http.client, ssl, struct, sys
+import http.client, socket, ssl, struct, sys
 
 domain, cert_path = sys.argv[1], sys.argv[2]
 # Build minimal RFC 1035 DNS query for localhost A record (txid=0x1234).
@@ -473,8 +534,19 @@ if r1.status != 200:
 check_resp(body1, "direct-doh")
 
 # 2. HTTPS DoH through Nginx on shared port 443 (/dq)
+# Dial 127.0.0.1:443 explicitly to avoid .local mDNS/DNS quirks while preserving
+# TLS SNI, certificate hostname verification, and HTTP Host header for domain.
+class LocalHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, dial_host, port, server_hostname, context, timeout=10):
+        super().__init__(dial_host, port, context=context, timeout=timeout)
+        self._server_hostname = server_hostname
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._server_hostname)
+
 ctx = ssl.create_default_context(cafile=cert_path)
-c2 = http.client.HTTPSConnection(domain, 443, context=ctx, timeout=10)
+c2 = LocalHTTPSConnection("127.0.0.1", 443, server_hostname=domain, context=ctx, timeout=10)
 c2.request("POST", "/dq", body=query, headers={"Content-Type": "application/dns-message", "Accept": "application/dns-message", "Host": domain})
 r2 = c2.getresponse()
 body2 = r2.read()
@@ -873,38 +945,83 @@ cp "${WORK_ROOT}/config-a.bak" "$CFG_PATH"
 assert_services_running
 pass "offline validation failure left symlink, snapshots, and live services untouched"
 
-# Step 6: Fault recovery drill 2 — partial startup failure on trew-nginx must auto-rollback.
-log "Running controlled partial-startup failure recovery drill..."
+# Step 6: Fault recovery drill 2 — real port-conflict partial startup failure on trew-nginx must auto-rollback.
+log "Running controlled partial-startup failure recovery drill (TCP port conflict)..."
+CONFLICT_PORT_FILE="${WORK_ROOT}/helpers/conflict.port"
+rm -f "$CONFLICT_PORT_FILE"
+cat > "${WORK_ROOT}/helpers/port_blocker.py" <<'PY'
+import signal, socket, sys, time
+
+port_file = sys.argv[1]
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("0.0.0.0", 0))
+s.listen(5)
+port = s.getsockname()[1]
+with open(port_file, "w") as f:
+    f.write(str(port))
+
+stop = False
+def _handle(_sig, _frame):
+    global stop
+    stop = True
+
+signal.signal(signal.SIGTERM, _handle)
+signal.signal(signal.SIGINT, _handle)
+while not stop:
+    time.sleep(0.2)
+s.close()
+PY
+python3 "${WORK_ROOT}/helpers/port_blocker.py" "$CONFLICT_PORT_FILE" &
+CONFLICT_PID=$!
+PIDS+=("$CONFLICT_PID")
+
+CONFLICT_PORT=""
+for _ in $(seq 1 50); do
+    if ! kill -0 "$CONFLICT_PID" 2>/dev/null; then
+        fail "port_blocker.py exited before binding conflict port"
+    fi
+    if [[ -s "$CONFLICT_PORT_FILE" ]]; then
+        CONFLICT_PORT="$(cat "$CONFLICT_PORT_FILE")"
+        break
+    fi
+    sleep 0.1
+done
+[[ -n "$CONFLICT_PORT" ]] || fail "timed out waiting for temporary conflict port"
+
 update_config_domain "$DOMAIN_C"
+python3 - "$CFG_PATH" "$CONFLICT_PORT" <<'PY'
+import json, sys
+p, port = sys.argv[1], int(sys.argv[2])
+cfg = json.load(open(p))
+cfg["server"]["listen_port"] = port
+cfg["server"]["public_port"] = port
+for inb in cfg["server"].get("inbounds", []):
+    if inb.get("share_main_port") and inb.get("listen_port"):
+        inb["listen_port"] = port
+with open(p, "w") as f:
+    json.dump(cfg, f, indent=2)
+PY
 "$TREW_BIN" server cert self-signed --config "$CFG_PATH" --out "$OUT_DIR" --hosts "${DOMAIN_A},${DOMAIN_B},${DOMAIN_C}" >/dev/null
 
-if [[ "$INIT_SYSTEM" == "systemd" ]]; then
-    systemctl mask trew-nginx >/dev/null 2>&1
-    MASKED_NGINX=1
-else
-    chmod -x /etc/init.d/trew-nginx
-    CHMOD_NGINX=1
+APPLY_C_OUT=""
+if APPLY_C_OUT="$("$TREW_BIN" apply --config "$CFG_PATH" --out "$OUT_DIR" 2>&1)"; then
+    fail "expected apply C to fail when trew-nginx listen port ${CONFLICT_PORT} is already occupied"
+fi
+if [[ "$APPLY_C_OUT" != *"start/reload trew-nginx failed"* ]]; then
+    fail "expected apply C failure output to contain 'start/reload trew-nginx failed', got: ${APPLY_C_OUT}"
 fi
 
-if "$TREW_BIN" apply --config "$CFG_PATH" --out "$OUT_DIR" >/dev/null 2>&1; then
-    fail "expected apply C to fail when trew-nginx is blocked"
-fi
-
-if [[ "$INIT_SYSTEM" == "systemd" ]]; then
-    systemctl unmask trew-nginx >/dev/null 2>&1
-    MASKED_NGINX=0
-    systemctl restart trew-nginx >/dev/null 2>&1
-else
-    chmod +x /etc/init.d/trew-nginx
-    CHMOD_NGINX=0
-    rc-service trew-nginx restart >/dev/null 2>&1
-fi
-
+# Verify trew apply automatically rolled back release, snapshots, live services, and DoH
+# without any manual unmask, chmod, or service restart.
 [[ "$(readlink "${OUT_DIR}/current")" == "$REL_RB" ]] || fail "current symlink did not roll back on partial startup failure"
 [[ "$(json_domain "${OUT_DIR}/applied-config.json")" == "$DOMAIN_A" ]] || fail "applied-config.json mutated on failed apply C"
 [[ "$(json_domain "${CFG_PATH}.prev")" == "$DOMAIN_B" ]] || fail ".prev mutated on failed apply C"
-cp "${WORK_ROOT}/config-a.bak" "$CFG_PATH"
 assert_services_running
-pass "partial startup failure auto-rolled back symlink & snapshots cleanly"
+verify_doh "$DOMAIN_A"
+
+kill "$CONFLICT_PID" 2>/dev/null || true
+wait "$CONFLICT_PID" 2>/dev/null || true
+cp "${WORK_ROOT}/config-a.bak" "$CFG_PATH"
+pass "partial startup failure auto-rolled back symlink, snapshots, live services, and DoH cleanly (no manual recovery)"
 
 pass "ALL PHASE 1 SERVER VERIFICATION CHECKS PASSED (${INIT_SYSTEM})"
