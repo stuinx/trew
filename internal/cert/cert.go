@@ -213,9 +213,70 @@ func InstallPEM(certDir string, certPEM, keyPEM []byte, expectedHosts ...string)
 	return nil
 }
 
+// ACMEEnvPath returns the restricted (0600) environment file path for ACME
+// credentials (such as TREW_CF_API_TOKEN) stored alongside configPath.
+func ACMEEnvPath(configPath string) string {
+	cfgPath, _ := normalizeRenewPaths(configPath, "")
+	return filepath.Join(filepath.Dir(cfgPath), "acme.env")
+}
+
+// LoadRestrictedEnvToken reads TREW_CF_API_TOKEN or CF_API_TOKEN from a restricted
+// (mode 0600 / no group or world permissions) env file. Returns ("", nil) if absent.
+func LoadRestrictedEnvToken(envPath string) (string, error) {
+	envPath = strings.TrimSpace(envPath)
+	if envPath == "" {
+		return "", nil
+	}
+	info, err := os.Stat(envPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("stat ACME env file %s: %w", envPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("ACME env file %s must be a regular file", envPath)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("ACME env file %s has insecure permissions %04o (require 0600)", envPath, info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(envPath)
+	if err != nil {
+		return "", fmt.Errorf("read ACME env file %s: %w", envPath, err)
+	}
+	var cfToken, fallback string
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			v = v[1 : len(v)-1]
+		}
+		switch k {
+		case "TREW_CF_API_TOKEN":
+			cfToken = strings.TrimSpace(v)
+		case "CF_API_TOKEN":
+			fallback = strings.TrimSpace(v)
+		}
+	}
+	if cfToken != "" {
+		return cfToken, nil
+	}
+	return fallback, nil
+}
+
 // RenderRenewSystemd renders the systemd service and timer units for automatic certificate renewal.
 func RenderRenewSystemd(configPath, outDir string) (service, timer string) {
 	cfgPath, out := normalizeRenewPaths(configPath, outDir)
+	envPath := ACMEEnvPath(cfgPath)
 	service = fmt.Sprintf(`[Unit]
 Description=trew TLS certificate renewal
 After=network-online.target
@@ -223,8 +284,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+EnvironmentFile=-%s
 ExecStart=%s server cert renew --if-due --yes --config %s --out %s
-`, DefaultBinaryPath, cfgPath, out)
+`, envPath, DefaultBinaryPath, cfgPath, out)
 
 	timer = `[Unit]
 Description=Daily trew TLS certificate renewal timer
@@ -244,10 +306,17 @@ WantedBy=timers.target
 // RenderRenewOpenRC renders the OpenRC/periodic renewal script for automatic certificate renewal.
 func RenderRenewOpenRC(configPath, outDir string) string {
 	cfgPath, out := normalizeRenewPaths(configPath, outDir)
+	envPath := ACMEEnvPath(cfgPath)
 	return fmt.Sprintf(`#!/bin/sh
 set -eu
+ENV_FILE=%q
+if [ -f "$ENV_FILE" ]; then
+    set -a
+    . "$ENV_FILE"
+    set +a
+fi
 exec %s server cert renew --if-due --yes --config %s --out %s
-`, DefaultBinaryPath, cfgPath, out)
+`, envPath, DefaultBinaryPath, cfgPath, out)
 }
 
 func normalizeRenewPaths(configPath, outDir string) (string, string) {

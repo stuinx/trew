@@ -286,6 +286,18 @@ func runClientTakeover(args []string, stdout, stderr io.Writer) error {
 	}
 }
 
+// RunTakeoverWatchdog executes the internal 60-second automatic takeover recovery watchdog.
+func RunTakeoverWatchdog(args []string, stderr io.Writer) error {
+	fs := newFS("_takeover-watchdog", stderr)
+	outDir := fs.String("out", sys.DefaultOutDir, "runtime output directory")
+	id := fs.String("id", "", "expected takeover undo journal id")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	_, err := sys.RunTakeoverWatchdog(context.Background(), *outDir, *id, nil)
+	return err
+}
+
 // WaitMosdns keeps activation pending until the local upstream accepts TCP connections.
 func WaitMosdns() error {
 	deadline := time.Now().Add(3 * time.Second)

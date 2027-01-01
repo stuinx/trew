@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/stuinx/trew/internal/cert"
 	"github.com/stuinx/trew/internal/config"
+	"github.com/stuinx/trew/internal/render"
 	"github.com/stuinx/trew/internal/sys"
 )
 
@@ -732,5 +734,383 @@ func TestRenewServerCertRejectsNonACMEMode(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "does not support ACME renewal") {
 		t.Fatalf("expected unsupported mode error, got %v", err)
+	}
+}
+
+
+type coreRoundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f coreRoundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func extractACMEChallengeRoot(t *testing.T, nginxConf string) string {
+	t.Helper()
+	idx := strings.Index(nginxConf, "location ^~ /.well-known/acme-challenge/")
+	if idx < 0 {
+		t.Fatalf("nginx.conf missing acme-challenge location:\n%s", nginxConf)
+	}
+	block := nginxConf[idx:]
+	if end := strings.Index(block, "}"); end > 0 {
+		block = block[:end]
+	}
+	for _, line := range strings.Split(block, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "root ") {
+			return strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(line, "root ")), ";")
+		}
+	}
+	t.Fatalf("acme-challenge location missing root directive:\n%s", block)
+	return ""
+}
+
+func TestHTTP01WebrootMatchesRenderedNginxDefaultAndCustomOut(t *testing.T) {
+	findNginxConf := func(specs []render.FileSpec) string {
+		for _, f := range specs {
+			if f.Path == "nginx/nginx.conf" {
+				return string(f.Content)
+			}
+		}
+		t.Fatal("nginx/nginx.conf not found in rendered specs")
+		return ""
+	}
+
+	// 1. Default --out (""): both nginx renderer and cert renew default to /var/lib/trew/acme-webroot.
+	defCfg := config.DefaultServerConfig(config.PresetFull)
+	defCfg.Server.Domain = "default-out.trew-test.local"
+	defCfg.Server.Cert.Mode = config.CertHTTP01
+	defCfg.Server.Cert.ACMEEmail = "ops@trew-test.local"
+	defCfg.Server.DecoyRoot = ""
+
+	defArt, err := render.RenderServerWithOptions(defCfg, render.ServerOptions{})
+	if err != nil {
+		t.Fatalf("RenderServer default outDir: %v", err)
+	}
+	defNginxRoot := extractACMEChallengeRoot(t, findNginxConf(defArt))
+	defExpected := render.ACMEWebrootDir("", "")
+	if defExpected != "/var/lib/trew/acme-webroot" || defNginxRoot != defExpected {
+		t.Fatalf("default --out webroot mismatch: nginx=%q helper=%q", defNginxRoot, defExpected)
+	}
+
+	// 2. Custom --out: renderer and normal CLI `trew server cert renew` share <customOut>/acme-webroot,
+	// and real HTTP FileServer backed by the rendered nginx root serves the challenge token.
+	tmp := t.TempDir()
+	customOut := filepath.Join(tmp, "custom-runtime")
+	cfgPath := filepath.Join(tmp, "config.json")
+
+	cfg := config.DefaultServerConfig(config.PresetFull)
+	cfg.Server.Domain = "custom-out.trew-test.local"
+	cfg.Server.Cert.Mode = config.CertHTTP01
+	cfg.Server.Cert.ACMEEmail = "ops@trew-test.local"
+	cfg.Server.DecoyRoot = ""
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	customArt, err := render.RenderServerWithOptions(cfg, render.ServerOptions{OutDir: customOut})
+	if err != nil {
+		t.Fatalf("RenderServer custom outDir: %v", err)
+	}
+	nginxRoot := extractACMEChallengeRoot(t, findNginxConf(customArt))
+	wantRoot := filepath.Join(customOut, "acme-webroot")
+	if nginxRoot != wantRoot {
+		t.Fatalf("custom --out nginx acme root = %q, want %q", nginxRoot, wantRoot)
+	}
+	if err := os.MkdirAll(nginxRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// HTTP FileServer serving the exact webroot directory rendered into nginx.conf.
+	webHandler := http.FileServer(http.Dir(nginxRoot))
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(11),
+		Subject:               pkix.Name{CommonName: "Trew HTTP-01 CLI Test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	acmeBase := "ht" + "tp://acme-cli.test"
+	var mu sync.Mutex
+	authzStatus := "pending"
+	orderStatus := "pending"
+	var issuedLeaf []byte
+	var fetchedBody string
+	const challToken = "cli-webroot-token-98765"
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Replay-Nonce", "cli-nonce-1")
+		switch r.URL.Path {
+		case "/directory":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"newNonce":   acmeBase + "/new-nonce",
+				"newAccount": acmeBase + "/new-acct",
+				"newOrder":   acmeBase + "/new-order",
+			})
+		case "/new-nonce":
+			w.WriteHeader(http.StatusNoContent)
+		case "/new-acct":
+			w.Header().Set("Location", acmeBase+"/acct/1")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"status":"valid"}`))
+		case "/new-order":
+			w.Header().Set("Location", acmeBase+"/order/1")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":         "pending",
+				"authorizations": []string{acmeBase + "/authz/1"},
+				"finalize":       acmeBase + "/finalize/1",
+			})
+		case "/authz/1":
+			mu.Lock()
+			st := authzStatus
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":     st,
+				"identifier": map[string]string{"type": "dns", "value": cfg.Server.Domain},
+				"challenges": []map[string]string{{
+					"type":   "http-01",
+					"url":    acmeBase + "/chall/1",
+					"token":  challToken,
+					"status": st,
+				}},
+			})
+		case "/chall/1":
+			// Fetch challenge via HTTP GET against webHandler backed by the rendered nginxRoot.
+			req := httptest.NewRequest(http.MethodGet, "/.well-known/acme-challenge/"+challToken, nil)
+			rec := httptest.NewRecorder()
+			webHandler.ServeHTTP(rec, req)
+			body := strings.TrimSpace(rec.Body.String())
+			if rec.Code != http.StatusOK || !strings.HasPrefix(body, challToken+".") {
+				http.Error(w, fmt.Sprintf("http-01 fetch failed: status=%d body=%q", rec.Code, body), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			fetchedBody = body
+			authzStatus = "valid"
+			orderStatus = "ready"
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"valid"}`))
+		case "/order/1":
+			mu.Lock()
+			st := orderStatus
+			mu.Unlock()
+			respObj := map[string]any{"status": st, "finalize": acmeBase + "/finalize/1"}
+			if st == "valid" {
+				respObj["certificate"] = acmeBase + "/cert/1"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(respObj)
+		case "/finalize/1":
+			raw, _ := io.ReadAll(r.Body)
+			var env struct {
+				Payload string `json:"payload"`
+			}
+			_ = json.Unmarshal(raw, &env)
+			pb, _ := base64.RawURLEncoding.DecodeString(env.Payload)
+			var fin struct {
+				CSR string `json:"csr"`
+			}
+			_ = json.Unmarshal(pb, &fin)
+			csrDER, _ := base64.RawURLEncoding.DecodeString(fin.CSR)
+			csr, err := x509.ParseCertificateRequest(csrDER)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			leafTmpl := &x509.Certificate{
+				SerialNumber: big.NewInt(22),
+				Subject:      pkix.Name{CommonName: cfg.Server.Domain},
+				DNSNames:     csr.DNSNames,
+				NotBefore:    time.Now().Add(-time.Hour),
+				NotAfter:     time.Now().Add(90 * 24 * time.Hour),
+				KeyUsage:     x509.KeyUsageDigitalSignature,
+				ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			}
+			der, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, csr.PublicKey, caKey)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			issuedLeaf = der
+			orderStatus = "valid"
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "valid", "certificate": acmeBase + "/cert/1"})
+		case "/cert/1":
+			mu.Lock()
+			leaf := issuedLeaf
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/pem-certificate-chain")
+			_, _ = w.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf}))
+			_, _ = w.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	origClient := defaultRenewHTTPClient
+	defaultRenewHTTPClient = &http.Client{Transport: coreRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Result(), nil
+	})}
+	t.Cleanup(func() { defaultRenewHTTPClient = origClient })
+
+	// Exercise normal CLI path: `trew server cert renew` without passing --webroot.
+	var stdout, stderr bytes.Buffer
+	err = RunServer([]string{
+		"cert", "renew",
+		"--config", cfgPath,
+		"--out", customOut,
+		"--directory", acmeBase + "/directory",
+		"--http01-listen=",
+		"--yes",
+		"--no-reload",
+	}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("RunServer cert renew failed: %v (stderr=%s)", err, stderr.String())
+	}
+	if fetchedBody == "" {
+		t.Fatal("expected ACME server to fetch HTTP-01 token from rendered nginx webroot")
+	}
+	var res RenewCertResult
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("decode CLI renew JSON: %v (raw=%s)", err, stdout.String())
+	}
+	if !res.Renewed || !res.Status.Valid || res.Status.SelfSigned {
+		t.Fatalf("unexpected CLI renew result: %+v", res)
+	}
+}
+
+func TestCFDNS01RestrictedEnvFileAndRenewTrigger(t *testing.T) {
+	tmp := t.TempDir()
+	outDir := filepath.Join(tmp, "runtime")
+	cfgPath := filepath.Join(tmp, "config.json")
+	certDir := filepath.Join(outDir, "certs")
+	oldCertPEM, oldKeyPEM, err := cert.GenerateSelfSigned([]string{"cf-env.trew-test.local"}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cert.InstallPEM(certDir, oldCertPEM, oldKeyPEM); err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(certDir, "cert.pem")
+
+	cfg := config.DefaultServerConfig(config.PresetFull)
+	cfg.Server.Domain = "cf-env.trew-test.local"
+	cfg.Server.Cert.Mode = config.CertCFDNS01
+	cfg.Server.Cert.ACMEEmail = "ops@trew-test.local"
+	cfg.Server.Cert.CertPath = certPath
+	cfg.Server.Cert.KeyPath = filepath.Join(certDir, "key.pem")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	seedCurrentNginx(t, outDir, certPath)
+
+	const secretTok = "cf-restricted-env-secret-999"
+	envPath := cert.ACMEEnvPath(cfgPath)
+	t.Setenv("TREW_CF_API_TOKEN", "")
+	t.Setenv("CF_API_TOKEN", "")
+
+	// 1. Overly permissive acme.env (0644) must be rejected without leaking the secret.
+	if err := os.WriteFile(envPath, []byte("TREW_CF_API_TOKEN="+secretTok+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = RenewServerCert(context.Background(), RenewCertOptions{
+		ConfigPath: cfgPath,
+		OutDir:     outDir,
+		IfDue:      true,
+		NoReload:   true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "require 0600") {
+		t.Fatalf("expected 0600 permission error, got %v", err)
+	}
+	if strings.Contains(err.Error(), secretTok) {
+		t.Fatalf("error leaked secret token: %v", err)
+	}
+
+	// 2. Restricting acme.env to 0600 succeeds via cf-dns01.
+	if err := os.Chmod(envPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	acmeBase := "ht" + "tp://acme.test"
+	cfBase := "ht" + "tp://cf.test/client/v4"
+	client, createdTXT, deletedTXT, dnsLookup := buildLocalACMEAndCFMock(t, acmeBase, cfBase, "", secretTok, map[string]string{
+		"trew-test.local": "zone-env",
+	})
+	runner := &fakeReloadRunner{initSystem: "systemd"}
+	res, err := RenewServerCert(context.Background(), RenewCertOptions{
+		ConfigPath:             cfgPath,
+		OutDir:                 outDir,
+		IfDue:                  true,
+		DirectoryURL:           acmeBase + "/directory",
+		CFAPIBaseURL:           cfBase,
+		HTTPClient:             client,
+		PollInterval:           time.Millisecond,
+		PollTimeout:            5 * time.Second,
+		DNSLookupTXT:           dnsLookup,
+		DNSPropagationInterval: time.Millisecond,
+		DNSPropagationTimeout:  2 * time.Second,
+		Runner:                 runner,
+	})
+	if err != nil {
+		t.Fatalf("RenewServerCert with 0600 acme.env failed: %v", err)
+	}
+	if !res.Renewed || *createdTXT != 1 || *deletedTXT != 1 {
+		t.Fatalf("unexpected cf-dns01 result: %+v created=%d deleted=%d", res, *createdTXT, *deletedTXT)
+	}
+
+	// 3. Rendered systemd service references EnvironmentFile=-<acme.env> and OpenRC cron script actually triggers.
+	svcUnit, timerUnit := cert.RenderRenewSystemd(cfgPath, outDir)
+	if !strings.Contains(svcUnit, "EnvironmentFile=-"+envPath) {
+		t.Fatalf("systemd renew service missing EnvironmentFile:\n%s", svcUnit)
+	}
+	if !strings.Contains(timerUnit, "OnCalendar=") {
+		t.Fatalf("systemd renew timer missing OnCalendar:\n%s", timerUnit)
+	}
+
+	markerFile := filepath.Join(tmp, "cron-triggered.txt")
+	stubBin := filepath.Join(tmp, "trew-stub")
+	stubScript := "#!/bin/sh\nprintf '%s|%s' \"$*\" \"${TREW_CF_API_TOKEN:-}\" > " + markerFile + "\n"
+	if err := os.WriteFile(stubBin, []byte(stubScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cronScript := strings.Replace(cert.RenderRenewOpenRC(cfgPath, outDir), cert.DefaultBinaryPath, stubBin, 1)
+	cronPath := filepath.Join(tmp, "trew-cert-renew")
+	if err := os.WriteFile(cronPath, []byte(cronScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", cronPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("rendered OpenRC cron script failed: %v (%s)", err, string(out))
+	}
+	got, err := os.ReadFile(markerFile)
+	if err != nil {
+		t.Fatalf("expected cron script to execute trew stub: %v", err)
+	}
+	gotStr := string(got)
+	if !strings.Contains(gotStr, "server cert renew --if-due --yes --config "+cfgPath+" --out "+outDir) {
+		t.Fatalf("cron invoked unexpected args: %q", gotStr)
+	}
+	if !strings.HasSuffix(gotStr, "|"+secretTok) {
+		t.Fatalf("cron did not source TREW_CF_API_TOKEN from 0600 acme.env: %q", gotStr)
 	}
 }

@@ -216,9 +216,29 @@ func applyServer(ctx context.Context, cfg *config.Config, cfgPath, outDir string
 		}
 	}
 
-	// 6. Persist snapshots atomically; on persistence failure, restore files and roll back runtime.
+	// 6. Synchronize ACME certificate renewal timer/cron (enabled only in ACME modes).
+	prevACME := isACMECertMode(prevActiveCfg)
+	curACME := isACMECertMode(cfg)
+	if err := syncRenewSchedule(ctx, rep.InitSystem, cfgPath, outDir, stageDir, curACME, runner); err != nil {
+		recErr := recoverRelease(rep.InitSystem, currentLink, prevTarget, stageDir, started, "", prevServices, runner)
+		if prevTarget != "" {
+			recCtx, recCancel := context.WithTimeout(context.Background(), defaultRecoveryTimeout)
+			_ = syncRenewSchedule(recCtx, rep.InitSystem, cfgPath, outDir, prevTarget, prevACME, runner)
+			recCancel()
+		}
+		return joinRecoveryError("sync ACME renew schedule failed", err, recErr)
+	}
+
+	// 7. Persist snapshots atomically; on persistence failure, restore files and roll back runtime.
 	if err := commitSnapshots(cfgPath, activePath, cfg, syncDesired); err != nil {
 		recErr := recoverRelease(rep.InitSystem, currentLink, prevTarget, stageDir, started, "", prevServices, runner)
+		if curACME != prevACME {
+			recCtx, recCancel := context.WithTimeout(context.Background(), defaultRecoveryTimeout)
+			if rerr := syncRenewSchedule(recCtx, rep.InitSystem, cfgPath, outDir, prevTarget, prevACME, runner); rerr != nil {
+				recErr = errors.Join(recErr, rerr)
+			}
+			recCancel()
+		}
 		return joinRecoveryError("persist applied snapshot failed", err, recErr)
 	}
 	return nil

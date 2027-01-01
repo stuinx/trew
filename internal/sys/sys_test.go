@@ -969,3 +969,120 @@ func TestRenderSystemdAndOpenRCUnits(t *testing.T) {
 		t.Fatalf("trew-doh unit missing _doh command:\n%s", dohUnit)
 	}
 }
+
+
+func TestApplyServerACMERenewScheduleSystemdAndOpenRC(t *testing.T) {
+	newOpenRCRunner := func() *mockRunner {
+		return &mockRunner{
+			files: map[string]string{
+				"/etc/os-release": "ID=alpine\nVERSION_ID=\"3.21\"\n",
+			},
+			stats: map[string]bool{
+				"/run/openrc": true,
+			},
+			bins: map[string]string{
+				"rc-service": "/sbin/rc-service",
+				"rc-update":  "/sbin/rc-update",
+			},
+		}
+	}
+
+	runCase := func(t *testing.T, initSys string) {
+		t.Helper()
+		tmp := t.TempDir()
+		outDir := filepath.Join(tmp, "var")
+		cfgPath := filepath.Join(tmp, "config.json")
+
+		newRunner := func() *mockRunner {
+			if initSys == InitSystemd {
+				return newSystemdMockRunner()
+			}
+			return newOpenRCRunner()
+		}
+
+		// 1. Non-ACME (self-signed): must NOT install or enable renew timer/cron.
+		cfgSelf := config.DefaultServerConfig(config.PresetFull)
+		cfgSelf.Server.Domain = "renew-test.local"
+		cfgSelf.Server.Cert.Mode = config.CertSelfSigned
+		if err := config.Save(cfgPath, cfgSelf); err != nil {
+			t.Fatal(err)
+		}
+		mr1 := newRunner()
+		if err := ApplyServer(cfgSelf, cfgPath, outDir, mr1); err != nil {
+			t.Fatalf("ApplyServer self-signed (%s): %v", initSys, err)
+		}
+		for _, joined := range mr1.calls {
+			if strings.Contains(joined, "trew-cert-renew") {
+				t.Fatalf("non-ACME self-signed (%s) should not touch trew-cert-renew, saw call: %s", initSys, joined)
+			}
+		}
+
+		// 2. ACME (http-01): must install and enable renew timer (systemd) or daily cron (OpenRC).
+		cfgACME := config.DefaultServerConfig(config.PresetFull)
+		cfgACME.Server.Domain = "renew-test.local"
+		cfgACME.Server.Cert.Mode = config.CertHTTP01
+		cfgACME.Server.Cert.ACMEEmail = "ops@renew-test.local"
+		if err := config.Save(cfgPath, cfgACME); err != nil {
+			t.Fatal(err)
+		}
+		mr2 := newRunner()
+		if err := ApplyServer(cfgACME, cfgPath, outDir, mr2); err != nil {
+			t.Fatalf("ApplyServer http-01 (%s): %v", initSys, err)
+		}
+		foundInstall := false
+		foundEnable := false
+		for _, joined := range mr2.calls {
+			if initSys == InitSystemd {
+				if strings.Contains(joined, renewSystemdTimerPath) {
+					foundInstall = true
+				}
+				if strings.Contains(joined, "systemctl enable --now trew-cert-renew.timer") {
+					foundEnable = true
+				}
+			} else {
+				if strings.Contains(joined, renewOpenRCScriptPath) {
+					foundInstall = true
+					foundEnable = true
+				}
+			}
+		}
+		if !foundInstall || !foundEnable {
+			t.Fatalf("ACME http-01 (%s) did not install/enable renew schedule: install=%v enable=%v", initSys, foundInstall, foundEnable)
+		}
+
+		// 3. Switch back to non-ACME (pem) when renew files exist: must disable/remove them.
+		cfgPEM := config.DefaultServerConfig(config.PresetFull)
+		cfgPEM.Server.Domain = "renew-test.local"
+		cfgPEM.Server.Cert.Mode = config.CertPEM
+		cfgPEM.Server.Cert.CertPath = "/tmp/fake-cert.pem"
+		cfgPEM.Server.Cert.KeyPath = "/tmp/fake-key.pem"
+		if err := config.Save(cfgPath, cfgPEM); err != nil {
+			t.Fatal(err)
+		}
+		mr3 := newRunner()
+		if initSys == InitSystemd {
+			mr3.stats[renewSystemdTimerPath] = true
+			mr3.stats[renewSystemdServicePath] = true
+		} else {
+			mr3.stats[renewOpenRCScriptPath] = true
+		}
+		if err := ApplyServer(cfgPEM, cfgPath, outDir, mr3); err != nil {
+			t.Fatalf("ApplyServer pem (%s): %v", initSys, err)
+		}
+		foundCleanup := false
+		for _, joined := range mr3.calls {
+			if initSys == InitSystemd && strings.Contains(joined, "systemctl disable --now trew-cert-renew.timer") {
+				foundCleanup = true
+			}
+			if initSys == InitOpenRC && strings.Contains(joined, "rm -f "+renewOpenRCScriptPath) {
+				foundCleanup = true
+			}
+		}
+		if !foundCleanup {
+			t.Fatalf("switching back to non-ACME (%s) did not disable/remove renew schedule", initSys)
+		}
+	}
+
+	t.Run("systemd", func(t *testing.T) { runCase(t, InitSystemd) })
+	t.Run("openrc", func(t *testing.T) { runCase(t, InitOpenRC) })
+}

@@ -15,7 +15,7 @@ Each release directory contains these files.
 | amd64 | `trew-linux-amd64` | `Xray-linux-64.zip` | `mosdns-linux-amd64.zip` |
 | arm64 | `trew-linux-arm64` | `Xray-linux-arm64-v8a.zip` | `mosdns-linux-arm64.zip` |
 
-Generate trew binaries with `make clean && make build-linux VERSION=<tag>`. The Xray and mosdns ZIPs must contain the respective executable at the archive root. Write a standard `sha256sum` manifest for each published release. Xray configuration generation targets 26.12.22 or later.
+Generate trew binaries with `make clean && make build-linux VERSION=<tag>`. The Xray and mosdns ZIPs must contain the respective executable at the archive root. Write a standard `sha256sum` manifest for each published release. Pinned release targets: Xray `26.12.22` (or compatible 26.12.22+) and mosdns `v5.3.4`.
 
 `trew menu --no-color` works with piped input. Use `88` for an on-demand binary update and `00` to enable the daily systemd timer or OpenRC cron job. The updater uses the HTTPS endpoint saved at installation. Run `trew apply` after updating to activate the new binaries in currently running services.
 

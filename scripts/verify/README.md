@@ -35,9 +35,23 @@ INSTALL_DEPS=1 bash scripts/verify/verify-debian13-systemd.sh
 INSTALL_DEPS=1 sh scripts/verify/verify-alpine-openrc.sh
 ```
 
-## Known Release Blockers (Not Covered by This Script)
-- **ACME / `trew server cert renew` not implemented**: `internal/cert/cert.go` (`RenderRenewSystemd` / `RenderRenewOpenRC`) renders renewal units invoking `trew server cert renew --if-due --yes ...`, which does not exist in `cmd/trew` / `internal/core/cli.go`. Only self-signed and manual PEM import are currently delivered.
-- **Unit rendering via CLI**: These verification scripts invoke the production renderer `trew server units render --init systemd|openrc --service <name> --out <outDir>` directly so no hand-written unit files can mask production unit bugs (automated `install-units` / `enable` packaging is still separate).
+## Client & Installer Verification (`verify-client-common.sh`)
+`scripts/verify/verify-client-common.sh` provides a repeatable, credential-safe verification suite for isolated Debian 12/13 (systemd) and Alpine (OpenRC) VMs covering:
+- Pinned dependency version checks (`Xray 26.12.22` and `mosdns v5.3.4`).
+- `packaging/install.sh --check --offline-dir` valid `SHA256SUMS` acceptance and corrupted-archive rejection.
+- Client `init`, `validate`, `apply`, nftables (`nft -c`), policy routing (`fwmark 0x9 lookup 109`), local DNS host override + adblock + `dns-stats.sock`, and `/etc/resolv.conf` content/symlink invariance.
+- Client HTTPS Web panel authenticated `/api/overview`, `/api/dns`, `/api/network`, and `/api/backup` consistency (without printing passwords or secrets).
+- Client takeover `confirm`, safe retry after confirm, and `recover` snapshot/desired consistency (`current`, `applied-config.json`, `config.json`).
+- Isolated `ip netns` transparent HTTP reachability (without proxy env) and optional DoH probing (`DOH_URL=...`).
+
+```sh
+# Inside an isolated disposable VM (Debian 12/13 or Alpine)
+bash scripts/verify/verify-client-common.sh
+```
+
+## ACME Renewal & Unit Installation Notes
+- `trew server cert renew` (`http-01` and `cf-dns01`) is implemented and shares the stable `<outDir>/acme-webroot` (default `/var/lib/trew/acme-webroot`) with Nginx `:80` `/.well-known/acme-challenge/`.
+- `trew apply` installs and enables `trew-cert-renew.timer` (systemd) or `/etc/periodic/daily/trew-cert-renew` (OpenRC) only for ACME modes (`http-01`, `cf-dns01`), reading `cf-dns01` tokens from restricted `0600` `acme.env`, and disables/removes the schedule for non-ACME modes (`self-signed`, `pem`).
 
 ## Debian 13 AppArmor Minimal-Privilege Setup (Unbound)
 Debian 13 enforces `/etc/apparmor.d/usr.sbin.unbound`, which denies `trew-unbound` from reading `<outDir>/releases/*/unbound/unbound.conf` by default. **Never disable AppArmor.** Instead, install only the minimal read-only local override for your `outDir` (default `/var/lib/trew`, or custom `--out <outDir>`):

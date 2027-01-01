@@ -11,6 +11,7 @@ import (
 
 	"github.com/stuinx/trew/internal/cert"
 	"github.com/stuinx/trew/internal/config"
+	"github.com/stuinx/trew/internal/render"
 	"github.com/stuinx/trew/internal/sys"
 )
 
@@ -183,6 +184,8 @@ type RenewCertResult struct {
 // already match) or re-applies the release (when cert paths changed or on fresh
 // bootstrap). If reload/apply fails, it restores the previous cert/key and config
 // so the old cert stays intact and subsequent --if-due runs retry cleanly.
+var defaultRenewHTTPClient *http.Client
+
 func RenewServerCert(ctx context.Context, opts RenewCertOptions) (RenewCertResult, error) {
 	cfg, err := loadServerConfig(opts.ConfigPath)
 	if err != nil {
@@ -223,10 +226,7 @@ func RenewServerCert(ctx context.Context, opts RenewCertOptions) (RenewCertResul
 
 	webroot := strings.TrimSpace(opts.WebrootDir)
 	if webroot == "" {
-		webroot = strings.TrimSpace(cfg.Server.DecoyRoot)
-	}
-	if webroot == "" {
-		webroot = filepath.Join(outDir, "decoy")
+		webroot = render.ACMEWebrootDir(outDir, cfg.Server.DecoyRoot)
 	}
 
 	cfToken := strings.TrimSpace(opts.CFAPIToken)
@@ -235,6 +235,13 @@ func RenewServerCert(ctx context.Context, opts RenewCertOptions) (RenewCertResul
 	}
 	if cfToken == "" {
 		cfToken = strings.TrimSpace(os.Getenv("CF_API_TOKEN"))
+	}
+	if cfToken == "" && mode == config.CertCFDNS01 {
+		fileToken, err := cert.LoadRestrictedEnvToken(cert.ACMEEnvPath(opts.ConfigPath))
+		if err != nil {
+			return RenewCertResult{}, err
+		}
+		cfToken = fileToken
 	}
 
 	certPEM, keyPEM, err := cert.IssueACME(ctx, cert.ACMEOptions{
@@ -247,7 +254,7 @@ func RenewServerCert(ctx context.Context, opts RenewCertOptions) (RenewCertResul
 		HTTP01ListenAddr:       opts.HTTP01ListenAddr,
 		CFAPIToken:             cfToken,
 		CFAPIBaseURL:           opts.CFAPIBaseURL,
-		HTTPClient:             opts.HTTPClient,
+		HTTPClient:             func() *http.Client { if opts.HTTPClient != nil { return opts.HTTPClient }; return defaultRenewHTTPClient }(),
 		PollInterval:           opts.PollInterval,
 		PollTimeout:            opts.PollTimeout,
 		DNSLookupTXT:           opts.DNSLookupTXT,

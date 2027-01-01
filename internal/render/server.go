@@ -53,6 +53,22 @@ type httpRoute struct {
 	Backend int
 }
 
+// ACMEWebrootDir returns the stable HTTP-01 challenge webroot shared by
+// Nginx (`/.well-known/acme-challenge/`) and `trew server cert renew`.
+// When decoyRoot is explicitly configured, it is used directly; otherwise
+// a release-independent directory `<outDir>/acme-webroot` is used so
+// challenges survive release switches for both default and custom --out.
+func ACMEWebrootDir(outDir, decoyRoot string) string {
+	if d := strings.TrimSpace(decoyRoot); d != "" {
+		return d
+	}
+	out := strings.TrimSpace(outDir)
+	if out == "" {
+		out = "/var/lib/trew"
+	}
+	return filepath.Join(out, "acme-webroot")
+}
+
 // RenderServer compiles a validated Server config with default options (HTTP/3 enabled).
 func RenderServer(cfg *config.Config) ([]FileSpec, error) {
 	return RenderServerWithOptions(cfg, ServerOptions{})
@@ -427,6 +443,11 @@ events {
 		if len(acmeHosts) > 0 {
 			serverName = strings.Join(acmeHosts, " ")
 		}
+		acmeRoot := ACMEWebrootDir(outDir, s.DecoyRoot)
+		rootDirective := acmeRoot
+		if strings.ContainsAny(acmeRoot, " \t;\"'") {
+			rootDirective = fmt.Sprintf("%q", acmeRoot)
+		}
 		b.WriteString(fmt.Sprintf(`    server {
         listen 80;
         listen [::]:80;
@@ -440,7 +461,7 @@ events {
             return 301 https://$host$request_uri;
         }
     }
-`, serverName, decoy))
+`, serverName, rootDirective))
 	}
 	b.WriteString("}\n")
 	return b.String()

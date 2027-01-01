@@ -63,6 +63,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return core.RunNode(args[1:], stdin, stdout, stderr)
 	case "_wait-mosdns":
 		return core.WaitMosdns()
+	case "_takeover-watchdog":
+		return core.RunTakeoverWatchdog(args[1:], stderr)
 	case "_doh":
 		return cmdDoH(args[1:], stderr)
 	case "_dns":

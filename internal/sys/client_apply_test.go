@@ -1,11 +1,14 @@
 package sys
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stuinx/trew/internal/config"
 	"github.com/stuinx/trew/internal/protocol"
@@ -113,4 +116,225 @@ func TestApplyClientOfflineFailureAndTakeoverConfirmRecover(t *testing.T) {
 	if _, err := os.Stat(undoPath); !os.IsNotExist(err) {
 		t.Fatal("expected takeover-undo.json to be removed after ConfirmTakeover")
 	}
+}
+
+
+func makeTestClientConfig(host string) *config.Config {
+	cfg := config.DefaultClientConfig()
+	cfg.Client.Nodes = []protocol.Node{{
+		ID:        "n1",
+		Protocol:  protocol.ProtocolVLESS,
+		Host:      host,
+		Port:      443,
+		UUID:      "11111111-1111-4111-8111-111111111111",
+		Transport: protocol.TransportXHTTP,
+		Security:  protocol.SecurityTLS,
+		Path:      "/x",
+	}}
+	return cfg
+}
+
+func TestClientTakeoverRecoverRestoresSnapshotsAndDesiredConsistency(t *testing.T) {
+	dir := t.TempDir()
+	outDir := filepath.Join(dir, "var")
+	cfgPath := filepath.Join(dir, "config.json")
+	mr := newSystemdMockRunner()
+
+	// Apply A and confirm it.
+	cfgA := makeTestClientConfig("a.trew-test.local")
+	if err := config.Save(cfgPath, cfgA); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyClient(cfgA, cfgPath, outDir, "", mr); err != nil {
+		t.Fatalf("ApplyClient A: %v", err)
+	}
+	relA, err := os.Readlink(filepath.Join(outDir, "current"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ConfirmTakeover(outDir); err != nil {
+		t.Fatalf("ConfirmTakeover A: %v", err)
+	}
+
+	// Confirming A must not block a subsequent safe Apply B.
+	cfgB := makeTestClientConfig("b.trew-test.local")
+	if err := config.Save(cfgPath, cfgB); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyClient(cfgB, cfgPath, outDir, "", mr); err != nil {
+		t.Fatalf("ApplyClient B after confirm A: %v", err)
+	}
+
+	// RecoverTakeover must restore current symlink, applied-config.json, cfgPath+.prev, and desired cfgPath to A.
+	if err := RecoverTakeover(outDir, mr); err != nil {
+		t.Fatalf("RecoverTakeover B->A: %v", err)
+	}
+	if got, _ := os.Readlink(filepath.Join(outDir, "current")); got != relA {
+		t.Fatalf("current symlink after recover = %q, want %q", got, relA)
+	}
+	appliedCfg, err := config.Load(filepath.Join(outDir, AppliedConfigFilename))
+	if err != nil {
+		t.Fatalf("load applied-config.json: %v", err)
+	}
+	if appliedCfg.Client.Nodes[0].Host != "a.trew-test.local" {
+		t.Fatalf("applied-config.json host = %q, want a.trew-test.local", appliedCfg.Client.Nodes[0].Host)
+	}
+	desiredCfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load desired config.json: %v", err)
+	}
+	if desiredCfg.Client.Nodes[0].Host != "a.trew-test.local" {
+		t.Fatalf("desired config.json host = %q, want a.trew-test.local", desiredCfg.Client.Nodes[0].Host)
+	}
+	if _, err := os.Stat(cfgPath + ".prev"); !os.IsNotExist(err) {
+		t.Fatalf("expected cfgPath.prev to be restored to absent (matching pre-B state), stat err=%v", err)
+	}
+}
+
+func TestClientTakeoverWatchdogTimeoutConfirmSupersedeAndCrashRecovery(t *testing.T) {
+	origTimeout := takeoverTimeout
+	takeoverTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { takeoverTimeout = origTimeout })
+
+	// 1. Unconfirmed takeover auto-recovers after deadline via RunTakeoverWatchdog.
+	t.Run("auto_recover_on_timeout", func(t *testing.T) {
+		dir := t.TempDir()
+		outDir := filepath.Join(dir, "var")
+		cfgPath := filepath.Join(dir, "config.json")
+		mr := newSystemdMockRunner()
+
+		cfgA := makeTestClientConfig("a.trew-test.local")
+		if err := config.Save(cfgPath, cfgA); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyClient(cfgA, cfgPath, outDir, "", mr); err != nil {
+			t.Fatal(err)
+		}
+		if err := ConfirmTakeover(outDir); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgB := makeTestClientConfig("b.trew-test.local")
+		if err := config.Save(cfgPath, cfgB); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyClient(cfgB, cfgPath, outDir, "", mr); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(filepath.Join(outDir, TakeoverUndoFilename))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var undo TakeoverUndo
+		if err := json.Unmarshal(raw, &undo); err != nil {
+			t.Fatal(err)
+		}
+		if undo.ID == "" || undo.DeadlineAt.IsZero() {
+			t.Fatalf("expected takeover-undo.json to carry ID and DeadlineAt: %+v", undo)
+		}
+
+		if _, err := RunTakeoverWatchdog(context.Background(), outDir, undo.ID, mr); err != nil {
+			t.Fatalf("RunTakeoverWatchdog: %v", err)
+		}
+		appliedCfg, err := config.Load(filepath.Join(outDir, AppliedConfigFilename))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if appliedCfg.Client.Nodes[0].Host != "a.trew-test.local" {
+			t.Fatalf("expected watchdog timeout to auto-recover to A, got %q", appliedCfg.Client.Nodes[0].Host)
+		}
+	})
+
+	// 2. Confirmed takeover causes watchdog to no-op cleanly.
+	t.Run("confirmed_takeover_noops", func(t *testing.T) {
+		dir := t.TempDir()
+		outDir := filepath.Join(dir, "var")
+		cfgPath := filepath.Join(dir, "config.json")
+		mr := newSystemdMockRunner()
+
+		cfgA := makeTestClientConfig("a.trew-test.local")
+		_ = config.Save(cfgPath, cfgA)
+		if err := ApplyClient(cfgA, cfgPath, outDir, "", mr); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(filepath.Join(outDir, TakeoverUndoFilename))
+		var undo TakeoverUndo
+		_ = json.Unmarshal(raw, &undo)
+		if err := ConfirmTakeover(outDir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RunTakeoverWatchdog(context.Background(), outDir, undo.ID, mr); err != nil {
+			t.Fatalf("watchdog after confirm failed: %v", err)
+		}
+		appliedCfg, err := config.Load(filepath.Join(outDir, AppliedConfigFilename))
+		if err != nil || appliedCfg.Client.Nodes[0].Host != "a.trew-test.local" {
+			t.Fatalf("confirmed state should remain A, got cfg=%+v err=%v", appliedCfg, err)
+		}
+	})
+
+	// 3. Stale watchdog ID from an older apply does not revert a newer apply.
+	t.Run("stale_watchdog_id_noops", func(t *testing.T) {
+		dir := t.TempDir()
+		outDir := filepath.Join(dir, "var")
+		cfgPath := filepath.Join(dir, "config.json")
+		mr := newSystemdMockRunner()
+
+		cfgA := makeTestClientConfig("a.trew-test.local")
+		_ = config.Save(cfgPath, cfgA)
+		if err := ApplyClient(cfgA, cfgPath, outDir, "", mr); err != nil {
+			t.Fatal(err)
+		}
+		rawA, _ := os.ReadFile(filepath.Join(outDir, TakeoverUndoFilename))
+		var undoA TakeoverUndo
+		_ = json.Unmarshal(rawA, &undoA)
+
+		cfgB := makeTestClientConfig("b.trew-test.local")
+		_ = config.Save(cfgPath, cfgB)
+		if err := ApplyClient(cfgB, cfgPath, outDir, "", mr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RunTakeoverWatchdog(context.Background(), outDir, undoA.ID, mr); err != nil {
+			t.Fatalf("stale watchdog returned error: %v", err)
+		}
+		appliedCfg, err := config.Load(filepath.Join(outDir, AppliedConfigFilename))
+		if err != nil || appliedCfg.Client.Nodes[0].Host != "b.trew-test.local" {
+			t.Fatalf("stale watchdog must not revert B, got %+v err=%v", appliedCfg, err)
+		}
+	})
+
+	// 4. Crash recovery: expired takeover-undo.json left on disk is recovered by CheckPendingTakeover.
+	t.Run("crash_recovery_expired_journal", func(t *testing.T) {
+		dir := t.TempDir()
+		outDir := filepath.Join(dir, "var")
+		cfgPath := filepath.Join(dir, "config.json")
+		mr := newSystemdMockRunner()
+
+		cfgA := makeTestClientConfig("a.trew-test.local")
+		_ = config.Save(cfgPath, cfgA)
+		if err := ApplyClient(cfgA, cfgPath, outDir, "", mr); err != nil {
+			t.Fatal(err)
+		}
+		if err := ConfirmTakeover(outDir); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgB := makeTestClientConfig("b.trew-test.local")
+		_ = config.Save(cfgPath, cfgB)
+		if err := ApplyClient(cfgB, cfgPath, outDir, "", mr); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(60 * time.Millisecond)
+
+		recovered, err := CheckPendingTakeover(outDir, time.Now().UTC(), mr)
+		if err != nil {
+			t.Fatalf("CheckPendingTakeover: %v", err)
+		}
+		if !recovered {
+			t.Fatal("expected expired takeover journal to trigger recovery")
+		}
+		appliedCfg, err := config.Load(filepath.Join(outDir, AppliedConfigFilename))
+		if err != nil || appliedCfg.Client.Nodes[0].Host != "a.trew-test.local" {
+			t.Fatalf("expected crash recovery to restore A, got %+v err=%v", appliedCfg, err)
+		}
+	})
 }

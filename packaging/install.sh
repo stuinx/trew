@@ -4,7 +4,7 @@ set -eu
 usage() {
     cat <<'HELP'
 Usage: install.sh [--mirror HTTPS_URL | --offline-dir DIR] [--check] [--update]
-Install verified trew, Xray and mosdns for Debian 12/13 or Alpine OpenRC.
+Install verified trew, Xray (pinned 26.12.22) and mosdns (pinned v5.3.4) for Debian 12/13 or Alpine OpenRC.
 The release directory contains SHA256SUMS, trew-linux-ARCH, Xray-linux-TARGET.zip
 and mosdns-linux-ARCH.zip for amd64 or arm64. A mirror serves this same layout.
 --check verifies and stages the binaries without installing packages or files.
