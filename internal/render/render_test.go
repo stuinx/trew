@@ -349,3 +349,50 @@ func TestRenderServerXHTTPStreamingHTTP11(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderServerHTTP01Port80ChallengeAndNft(t *testing.T) {
+	cfg := config.DefaultServerConfig(config.PresetFull)
+	cfg.Server.Domain = "acme.trew-test.local"
+	cfg.Server.DecoyRoot = "/var/lib/trew/decoy"
+	cfg.Server.Cert.Mode = config.CertHTTP01
+
+	files, err := RenderServer(cfg)
+	if err != nil {
+		t.Fatalf("RenderServer http-01: %v", err)
+	}
+	byPath := map[string]string{}
+	for _, f := range files {
+		byPath[f.Path] = string(f.Content)
+	}
+
+	nginx := byPath[NginxServerPath]
+	for _, want := range []string{
+		"listen 80;",
+		"listen [::]:80;",
+		"server_name acme.trew-test.local;",
+		"location ^~ /.well-known/acme-challenge/ {",
+		"root /var/lib/trew/decoy;",
+		"return 301 https://$host$request_uri;",
+	} {
+		if !strings.Contains(nginx, want) {
+			t.Fatalf("http-01 nginx missing %q:\n%s", want, nginx)
+		}
+	}
+
+	nft := byPath[NftServerPath]
+	if !strings.Contains(nft, "80") {
+		t.Fatalf("http-01 nftables should allow tcp port 80:\n%s", nft)
+	}
+
+	// Non-http-01 modes should not open port 80 challenge listener.
+	cfg.Server.Cert.Mode = config.CertCFDNS01
+	files2, err := RenderServer(cfg)
+	if err != nil {
+		t.Fatalf("RenderServer cf-dns01: %v", err)
+	}
+	for _, f := range files2 {
+		if f.Path == NginxServerPath && strings.Contains(string(f.Content), "listen 80;") {
+			t.Fatalf("cf-dns01 nginx should not open port 80:\n%s", string(f.Content))
+		}
+	}
+}

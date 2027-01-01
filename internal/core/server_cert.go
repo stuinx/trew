@@ -142,21 +142,28 @@ func normalizeOutDir(outDir string) string {
 
 // RenewCertOptions configures ACME certificate issuance/renewal for the Server.
 type RenewCertOptions struct {
-	ConfigPath      string
-	OutDir          string
-	IfDue           bool
-	Force           bool
-	RenewBeforeDays int
-	WebrootDir      string
-	DirectoryURL    string
-	CFAPIToken      string
-	CFAPIBaseURL    string
-	NoReload        bool
-	Now             time.Time
-	HTTPClient      *http.Client
-	PollInterval    time.Duration
-	PollTimeout     time.Duration
-	Runner          sys.Runner
+	ConfigPath             string
+	OutDir                 string
+	IfDue                  bool
+	Force                  bool
+	RenewBeforeDays        int
+	WebrootDir             string
+	HTTP01ListenAddr       string
+	DirectoryURL           string
+	CFAPIToken             string
+	CFAPIBaseURL           string
+	NoReload               bool
+	Now                    time.Time
+	HTTPClient             *http.Client
+	PollInterval           time.Duration
+	PollTimeout            time.Duration
+	DNSLookupTXT           func(ctx context.Context, name string) ([]string, error)
+	DNSPropagationInterval time.Duration
+	DNSPropagationTimeout  time.Duration
+	Runner                 sys.Runner
+	// Optional hooks for testing reload/apply behavior without mutating host services.
+	ReloadFn func(ctx context.Context, service string, runner sys.Runner) error
+	ApplyFn  func(cfgPath, outDir string, runner sys.Runner) error
 }
 
 // RenewCertResult reports the outcome of a server cert renew run.
@@ -165,13 +172,17 @@ type RenewCertResult struct {
 	Renewed  bool        `json:"renewed"`
 	Skipped  bool        `json:"skipped"`
 	Reloaded bool        `json:"reloaded"`
+	Applied  bool        `json:"applied"`
 	Reason   string      `json:"reason,omitempty"`
 	Status   cert.Status `json:"status"`
 }
 
 // RenewServerCert issues or renews the Server's TLS certificate via ACME HTTP-01
 // or Cloudflare DNS-01, atomically installs the new cert/key pair, updates
-// config.json paths, and reloads trew-nginx unless NoReload is set.
+// config.json paths, and either reloads trew-nginx (when paths & rendered nginx
+// already match) or re-applies the release (when cert paths changed or on fresh
+// bootstrap). If reload/apply fails, it restores the previous cert/key and config
+// so the old cert stays intact and subsequent --if-due runs retry cleanly.
 func RenewServerCert(ctx context.Context, opts RenewCertOptions) (RenewCertResult, error) {
 	cfg, err := loadServerConfig(opts.ConfigPath)
 	if err != nil {
@@ -227,40 +238,95 @@ func RenewServerCert(ctx context.Context, opts RenewCertOptions) (RenewCertResul
 	}
 
 	certPEM, keyPEM, err := cert.IssueACME(ctx, cert.ACMEOptions{
-		DirectoryURL:   opts.DirectoryURL,
-		Email:          cfg.Server.Cert.ACMEEmail,
-		AccountKeyPath: filepath.Join(certDir, "acme-account.key"),
-		Domains:        hosts,
-		Mode:           mode,
-		WebrootDir:     webroot,
-		CFAPIToken:     cfToken,
-		CFAPIBaseURL:   opts.CFAPIBaseURL,
-		HTTPClient:     opts.HTTPClient,
-		PollInterval:   opts.PollInterval,
-		PollTimeout:    opts.PollTimeout,
+		DirectoryURL:           opts.DirectoryURL,
+		Email:                  cfg.Server.Cert.ACMEEmail,
+		AccountKeyPath:         filepath.Join(certDir, "acme-account.key"),
+		Domains:                hosts,
+		Mode:                   mode,
+		WebrootDir:             webroot,
+		HTTP01ListenAddr:       opts.HTTP01ListenAddr,
+		CFAPIToken:             cfToken,
+		CFAPIBaseURL:           opts.CFAPIBaseURL,
+		HTTPClient:             opts.HTTPClient,
+		PollInterval:           opts.PollInterval,
+		PollTimeout:            opts.PollTimeout,
+		DNSLookupTXT:           opts.DNSLookupTXT,
+		DNSPropagationInterval: opts.DNSPropagationInterval,
+		DNSPropagationTimeout:  opts.DNSPropagationTimeout,
 	})
 	if err != nil {
 		return RenewCertResult{}, err
+	}
+
+	newCertPath := filepath.Join(certDir, "cert.pem")
+	newKeyPath := filepath.Join(certDir, "key.pem")
+	oldCertPathCfg := strings.TrimSpace(cfg.Server.Cert.CertPath)
+	oldKeyPathCfg := strings.TrimSpace(cfg.Server.Cert.KeyPath)
+
+	// Snapshot previous cert/key and config so failed reload/apply can roll back cleanly
+	// without leaving a fresh cert on disk that would cause --if-due to skip retries.
+	oldCertPEM, oldCertErr := os.ReadFile(newCertPath)
+	oldKeyPEM, oldKeyErr := os.ReadFile(newKeyPath)
+	hadOldPair := oldCertErr == nil && oldKeyErr == nil
+	oldCfgBytes, _ := os.ReadFile(opts.ConfigPath)
+
+	rollbackInstalled := func() {
+		if hadOldPair {
+			_ = cert.InstallPEM(certDir, oldCertPEM, oldKeyPEM)
+		} else {
+			_ = os.Remove(newCertPath)
+			_ = os.Remove(newKeyPath)
+		}
+		if len(oldCfgBytes) > 0 {
+			_ = os.WriteFile(opts.ConfigPath, oldCfgBytes, 0o600)
+		}
 	}
 
 	if err := cert.InstallPEM(certDir, certPEM, keyPEM, hosts...); err != nil {
 		return RenewCertResult{}, err
 	}
 
-	newCertPath := filepath.Join(certDir, "cert.pem")
-	newKeyPath := filepath.Join(certDir, "key.pem")
 	cfg.Server.Cert.CertPath = newCertPath
 	cfg.Server.Cert.KeyPath = newKeyPath
 	if err := config.Save(opts.ConfigPath, cfg); err != nil {
+		rollbackInstalled()
 		return RenewCertResult{}, err
 	}
 
 	reloaded := false
+	applied := false
 	if !opts.NoReload {
-		if err := sys.ReloadService(ctx, sys.ServiceNginx, opts.Runner); err != nil {
-			return RenewCertResult{}, fmt.Errorf("certificate installed at %s, but reload %s failed: %w", newCertPath, sys.ServiceNginx, err)
+		needApply := oldCertPathCfg != newCertPath || oldKeyPathCfg != newKeyPath
+		if !needApply {
+			// Also require re-apply if no rendered nginx.conf exists yet or it does not reference newCertPath.
+			nginxBytes, rerr := os.ReadFile(filepath.Join(outDir, "current", "nginx", "nginx.conf"))
+			if rerr != nil || !strings.Contains(string(nginxBytes), newCertPath) {
+				needApply = true
+			}
 		}
-		reloaded = true
+
+		if needApply {
+			applyFn := opts.ApplyFn
+			if applyFn == nil {
+				applyFn = Apply
+			}
+			if err := applyFn(opts.ConfigPath, outDir, opts.Runner); err != nil {
+				rollbackInstalled()
+				return RenewCertResult{}, fmt.Errorf("apply after cert install failed (rolled back previous cert): %w", err)
+			}
+			applied = true
+			reloaded = true
+		} else {
+			reloadFn := opts.ReloadFn
+			if reloadFn == nil {
+				reloadFn = sys.ReloadService
+			}
+			if err := reloadFn(ctx, sys.ServiceNginx, opts.Runner); err != nil {
+				rollbackInstalled()
+				return RenewCertResult{}, fmt.Errorf("reload %s after cert install failed (rolled back previous cert): %w", sys.ServiceNginx, err)
+			}
+			reloaded = true
+		}
 	}
 
 	newStatus := cert.InspectPEM(newCertPath, newKeyPath, time.Now().UTC(), hosts...)
@@ -269,6 +335,7 @@ func RenewServerCert(ctx context.Context, opts RenewCertOptions) (RenewCertResul
 		Renewed:  true,
 		Skipped:  false,
 		Reloaded: reloaded,
+		Applied:  applied,
 		Status:   newStatus,
 	}, nil
 }

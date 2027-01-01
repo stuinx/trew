@@ -7,11 +7,13 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -26,6 +28,7 @@ import (
 
 	"github.com/stuinx/trew/internal/cert"
 	"github.com/stuinx/trew/internal/config"
+	"github.com/stuinx/trew/internal/sys"
 )
 
 type testRoundTripper func(*http.Request) (*http.Response, error)
@@ -103,8 +106,9 @@ func (f *fakeReloadRunner) hasCall(sub string) bool {
 }
 
 // buildLocalACMEAndCFMock returns an in-memory HTTP client serving both an RFC 8555 ACME CA
-// and a Cloudflare v4 DNS API mock without opening any local TCP listener.
-func buildLocalACMEAndCFMock(t *testing.T, acmeBase, cfBase, webroot, cfToken string, zones map[string]string) (*http.Client, *int, *int) {
+// (verifying HTTP-01 via real HTTP GET against cert.NewHTTP01ChallengeHandler) and a
+// Cloudflare v4 DNS API mock without opening any local TCP listener.
+func buildLocalACMEAndCFMock(t *testing.T, acmeBase, cfBase, webroot, cfToken string, zones map[string]string) (*http.Client, *int, *int, func(context.Context, string) ([]string, error)) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -158,6 +162,18 @@ func buildLocalACMEAndCFMock(t *testing.T, acmeBase, cfBase, webroot, cfToken st
 		return base64.RawURLEncoding.EncodeToString(sum[:])
 	}
 
+	dnsLookup := func(_ context.Context, fqdn string) ([]string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		var out []string
+		for _, rec := range txtRecords {
+			if rec[0] == fqdn {
+				out = append(out, rec[1])
+			}
+		}
+		return out, nil
+	}
+
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host == "cf.test" {
 			w.Header().Set("Content-Type", "application/json")
@@ -201,7 +217,6 @@ func buildLocalACMEAndCFMock(t *testing.T, acmeBase, cfBase, webroot, cfToken st
 			return
 		}
 
-		// ACME handler
 		mu.Lock()
 		nonceN++
 		nonce := fmt.Sprintf("n-%d", nonceN)
@@ -296,8 +311,15 @@ func buildLocalACMEAndCFMock(t *testing.T, acmeBase, cfBase, webroot, cfToken st
 			keyAuth := az.token + "." + thumbprint(pub)
 			ok := false
 			if kind == "http" {
-				b, err := os.ReadFile(filepath.Join(webroot, ".well-known", "acme-challenge", az.token))
-				ok = err == nil && strings.TrimSpace(string(b)) == keyAuth
+				// Real HTTP GET verification against HTTP-01 challenge handler.
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodGet, "/.well-known/acme-challenge/"+az.token, nil)
+				req.Host = az.domain
+				cert.NewHTTP01ChallengeHandler(webroot).ServeHTTP(rec, req)
+				resp := rec.Result()
+				b, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				ok = err == nil && resp.StatusCode == http.StatusOK && strings.TrimSpace(string(b)) == keyAuth
 			} else {
 				sum := sha256.Sum256([]byte(keyAuth))
 				want := base64.RawURLEncoding.EncodeToString(sum[:])
@@ -368,31 +390,75 @@ func buildLocalACMEAndCFMock(t *testing.T, acmeBase, cfBase, webroot, cfToken st
 			return res, nil
 		}),
 	}
-	return client, &createdTXT, &deletedTXT
+	return client, &createdTXT, &deletedTXT, dnsLookup
 }
 
-func TestRenewServerCertHTTP01AndCLIIfDueSkip(t *testing.T) {
+func loadLeafCert(t *testing.T, certPath, keyPath string) *x509.Certificate {
+	t.Helper()
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatalf("LoadX509KeyPair: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	return leaf
+}
+
+func seedCurrentNginx(t *testing.T, outDir, certPath string) {
+	t.Helper()
+	p := filepath.Join(outDir, "current", "nginx", "nginx.conf")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("ssl_certificate "+certPath+";\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRenewServerCertHTTP01ReloadServesNewLeafAndCLIIfDueSkip(t *testing.T) {
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.json")
 	outDir := filepath.Join(tmp, "runtime")
 	webroot := filepath.Join(outDir, "decoy")
+	certPath := filepath.Join(outDir, "certs", "cert.pem")
+	keyPath := filepath.Join(outDir, "certs", "key.pem")
 
+	// Start with an existing self-signed cert and rendered nginx referencing certPath.
 	cfg := config.DefaultServerConfig(config.PresetFull)
-	cfg.Server.Domain = "vpn.example.com"
+	cfg.Server.Domain = "vpn.trew-test.local"
 	cfg.Server.DecoyRoot = webroot
 	cfg.Server.Cert.Mode = config.CertHTTP01
-	cfg.Server.Cert.ACMEEmail = "ops@example.com"
+	cfg.Server.Cert.ACMEEmail = "ops@trew-test.local"
+	cfg.Server.Cert.CertPath = certPath
+	cfg.Server.Cert.KeyPath = keyPath
 	for i := range cfg.Server.Inbounds {
 		if cfg.Server.Inbounds[i].Host != "" {
-			cfg.Server.Inbounds[i].Host = "vpn.example.com"
+			cfg.Server.Inbounds[i].Host = "vpn.trew-test.local"
 		}
 	}
 	if err := config.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)
 	}
+	oldCertPEM, oldKeyPEM, err := cert.GenerateSelfSigned([]string{"vpn.trew-test.local"}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cert.InstallPEM(filepath.Join(outDir, "certs"), oldCertPEM, oldKeyPEM, "vpn.trew-test.local"); err != nil {
+		t.Fatal(err)
+	}
+	seedCurrentNginx(t, outDir, certPath)
+
+	// Simulated live TLS service currently presenting the old self-signed leaf.
+	servedLeaf := loadLeafCert(t, certPath, keyPath)
+	oldSerial := servedLeaf.SerialNumber.String()
+	if servedLeaf.Issuer.CommonName == "Trew Core Test Root CA" {
+		t.Fatalf("expected old self-signed leaf before renew")
+	}
 
 	acmeBase := "http://" + "acme.test"
-	client, _, _ := buildLocalACMEAndCFMock(t, acmeBase, "", webroot, "", nil)
+	client, _, _, _ := buildLocalACMEAndCFMock(t, acmeBase, "", webroot, "", nil)
 	runner := &fakeReloadRunner{initSystem: "systemd"}
 
 	res, err := RenewServerCert(context.Background(), RenewCertOptions{
@@ -404,32 +470,30 @@ func TestRenewServerCertHTTP01AndCLIIfDueSkip(t *testing.T) {
 		PollInterval: time.Millisecond,
 		PollTimeout:  5 * time.Second,
 		Runner:       runner,
+		ReloadFn: func(ctx context.Context, svc string, r sys.Runner) error {
+			if err := sys.ReloadService(ctx, svc, r); err != nil {
+				return err
+			}
+			// Simulate trew-nginx reloading cert.pem/key.pem from disk.
+			servedLeaf = loadLeafCert(t, certPath, keyPath)
+			return nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("RenewServerCert http-01: %v", err)
 	}
-	if !res.Renewed || res.Skipped || !res.Reloaded {
+	if !res.Renewed || res.Skipped || !res.Reloaded || res.Applied {
 		t.Fatalf("unexpected renew result: %+v", res)
-	}
-	if !res.Status.Valid || res.Status.SelfSigned {
-		t.Fatalf("expected valid non-self-signed cert, got %+v", res.Status)
 	}
 	if !runner.hasCall("systemctl reload-or-restart trew-nginx") {
 		t.Fatalf("expected systemd trew-nginx reload, calls=%v", runner.calls)
 	}
-
-	// Verify config.json updated with installed cert/key paths.
-	reloadedCfg, err := config.Load(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reloadedCfg.Server.Cert.CertPath != filepath.Join(outDir, "certs", "cert.pem") {
-		t.Fatalf("unexpected saved cert_path: %q", reloadedCfg.Server.Cert.CertPath)
+	if servedLeaf.SerialNumber.String() == oldSerial || servedLeaf.Issuer.CommonName != "Trew Core Test Root CA" {
+		t.Fatalf("expected reloaded service to present new CA leaf, got serial=%s issuer=%q",
+			servedLeaf.SerialNumber.String(), servedLeaf.Issuer.CommonName)
 	}
 
-	// Now invoke the exact systemd/OpenRC renew CLI command:
-	// `trew server cert renew --if-due --yes --config <cfg> --out <out>`
-	// Because the newly issued cert has ~90 days left (>30), it must skip cleanly without network.
+	// CLI renew with --if-due --yes skips cleanly on fresh cert without network access.
 	var stdout, stderr bytes.Buffer
 	err = RunServer([]string{"cert", "renew", "--if-due", "--yes", "--config", cfgPath, "--out", outDir}, &stdout, &stderr)
 	if err != nil {
@@ -444,44 +508,199 @@ func TestRenewServerCertHTTP01AndCLIIfDueSkip(t *testing.T) {
 	}
 }
 
-func TestRenewServerCertCFDNS01AndOpenRCReload(t *testing.T) {
+func TestRenewServerCertPathChangeTriggersApplyInsteadOfStaleReload(t *testing.T) {
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.json")
 	outDir := filepath.Join(tmp, "runtime")
+	webroot := filepath.Join(outDir, "decoy")
 
+	// Config currently points to a legacy/different cert path, so reload alone would keep old nginx.conf.
 	cfg := config.DefaultServerConfig(config.PresetFull)
-	cfg.Server.Domain = "edge.example.com"
-	cfg.Server.Cert.Mode = config.CertCFDNS01
-	cfg.Server.Cert.ACMEEmail = "ops@example.com"
+	cfg.Server.Domain = "migrate.trew-test.local"
+	cfg.Server.DecoyRoot = webroot
+	cfg.Server.Cert.Mode = config.CertHTTP01
+	cfg.Server.Cert.CertPath = "/legacy/old/cert.pem"
+	cfg.Server.Cert.KeyPath = "/legacy/old/key.pem"
 	for i := range cfg.Server.Inbounds {
 		if cfg.Server.Inbounds[i].Host != "" {
-			cfg.Server.Inbounds[i].Host = "edge.example.com"
+			cfg.Server.Inbounds[i].Host = "migrate.trew-test.local"
+		}
+	}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	seedCurrentNginx(t, outDir, "/legacy/old/cert.pem")
+
+	acmeBase := "http://" + "acme.test"
+	client, _, _, _ := buildLocalACMEAndCFMock(t, acmeBase, "", webroot, "", nil)
+
+	applyCalled := false
+	reloadCalled := false
+	res, err := RenewServerCert(context.Background(), RenewCertOptions{
+		ConfigPath:   cfgPath,
+		OutDir:       outDir,
+		IfDue:        true,
+		DirectoryURL: acmeBase + "/directory",
+		HTTPClient:   client,
+		PollInterval: time.Millisecond,
+		PollTimeout:  5 * time.Second,
+		ApplyFn: func(cp, od string, _ sys.Runner) error {
+			applyCalled = true
+			// Verify config.json already contains the new cert path before apply runs.
+			loaded, err := config.Load(cp)
+			if err != nil {
+				return err
+			}
+			want := filepath.Join(od, "certs", "cert.pem")
+			if loaded.Server.Cert.CertPath != want {
+				return fmt.Errorf("expected config cert_path=%s during apply, got %s", want, loaded.Server.Cert.CertPath)
+			}
+			return nil
+		},
+		ReloadFn: func(context.Context, string, sys.Runner) error {
+			reloadCalled = true
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenewServerCert path change: %v", err)
+	}
+	if !applyCalled || reloadCalled || !res.Applied || !res.Reloaded {
+		t.Fatalf("expected ApplyFn (not ReloadFn) when cert path changed: applyCalled=%v reloadCalled=%v res=%+v",
+			applyCalled, reloadCalled, res)
+	}
+}
+
+func TestRenewServerCertFailedReloadPreservesOldCertAndRetriesOnIfDue(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+	outDir := filepath.Join(tmp, "runtime")
+	webroot := filepath.Join(outDir, "decoy")
+	certPath := filepath.Join(outDir, "certs", "cert.pem")
+	keyPath := filepath.Join(outDir, "certs", "key.pem")
+
+	cfg := config.DefaultServerConfig(config.PresetFull)
+	cfg.Server.Domain = "retry.trew-test.local"
+	cfg.Server.DecoyRoot = webroot
+	cfg.Server.Cert.Mode = config.CertHTTP01
+	cfg.Server.Cert.CertPath = certPath
+	cfg.Server.Cert.KeyPath = keyPath
+	for i := range cfg.Server.Inbounds {
+		if cfg.Server.Inbounds[i].Host != "" {
+			cfg.Server.Inbounds[i].Host = "retry.trew-test.local"
 		}
 	}
 	if err := config.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)
 	}
 
+	oldCertPEM, oldKeyPEM, err := cert.GenerateSelfSigned([]string{"retry.trew-test.local"}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cert.InstallPEM(filepath.Join(outDir, "certs"), oldCertPEM, oldKeyPEM, "retry.trew-test.local"); err != nil {
+		t.Fatal(err)
+	}
+	seedCurrentNginx(t, outDir, certPath)
+
+	acmeBase := "http://" + "acme.test"
+	client, _, _, _ := buildLocalACMEAndCFMock(t, acmeBase, "", webroot, "", nil)
+
+	// Attempt 1: reload fails -> must roll back cert/key to previous self-signed pair.
+	_, err = RenewServerCert(context.Background(), RenewCertOptions{
+		ConfigPath:   cfgPath,
+		OutDir:       outDir,
+		IfDue:        true,
+		DirectoryURL: acmeBase + "/directory",
+		HTTPClient:   client,
+		PollInterval: time.Millisecond,
+		PollTimeout:  5 * time.Second,
+		ReloadFn: func(context.Context, string, sys.Runner) error {
+			return errors.New("simulated nginx reload failure")
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "rolled back") {
+		t.Fatalf("expected rollback error on failed reload, got %v", err)
+	}
+
+	diskCert, _ := os.ReadFile(certPath)
+	diskKey, _ := os.ReadFile(keyPath)
+	if !bytes.Equal(diskCert, oldCertPEM) || !bytes.Equal(diskKey, oldKeyPEM) {
+		t.Fatalf("expected old cert/key preserved after reload failure")
+	}
+
+	// Attempt 2: next --if-due run must NOT skip; once reload succeeds, new leaf is served.
+	var servedLeaf *x509.Certificate
+	res2, err := RenewServerCert(context.Background(), RenewCertOptions{
+		ConfigPath:   cfgPath,
+		OutDir:       outDir,
+		IfDue:        true,
+		DirectoryURL: acmeBase + "/directory",
+		HTTPClient:   client,
+		PollInterval: time.Millisecond,
+		PollTimeout:  5 * time.Second,
+		ReloadFn: func(context.Context, string, sys.Runner) error {
+			servedLeaf = loadLeafCert(t, certPath, keyPath)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("second --if-due retry failed: %v", err)
+	}
+	if !res2.Renewed || res2.Skipped || !res2.Reloaded {
+		t.Fatalf("expected retry to renew instead of skip, got %+v", res2)
+	}
+	if servedLeaf == nil || servedLeaf.Issuer.CommonName != "Trew Core Test Root CA" {
+		t.Fatalf("expected new CA leaf after retry reload, got %+v", servedLeaf)
+	}
+}
+
+func TestRenewServerCertCFDNS01AndOpenRCReload(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+	outDir := filepath.Join(tmp, "runtime")
+	certPath := filepath.Join(outDir, "certs", "cert.pem")
+	keyPath := filepath.Join(outDir, "certs", "key.pem")
+
+	cfg := config.DefaultServerConfig(config.PresetFull)
+	cfg.Server.Domain = "edge.trew-test.local"
+	cfg.Server.Cert.Mode = config.CertCFDNS01
+	cfg.Server.Cert.ACMEEmail = "ops@trew-test.local"
+	cfg.Server.Cert.CertPath = certPath
+	cfg.Server.Cert.KeyPath = keyPath
+	for i := range cfg.Server.Inbounds {
+		if cfg.Server.Inbounds[i].Host != "" {
+			cfg.Server.Inbounds[i].Host = "edge.trew-test.local"
+		}
+	}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	seedCurrentNginx(t, outDir, certPath)
+
 	const testTok = "cf-test-env-token-001"
 	t.Setenv("TREW_CF_API_TOKEN", testTok)
 
 	acmeBase := "http://" + "acme.test"
 	cfBase := "http://" + "cf.test/client/v4"
-	client, createdTXT, deletedTXT := buildLocalACMEAndCFMock(t, acmeBase, cfBase, "", testTok, map[string]string{
-		"example.com": "zone-abc",
+	client, createdTXT, deletedTXT, dnsLookup := buildLocalACMEAndCFMock(t, acmeBase, cfBase, "", testTok, map[string]string{
+		"trew-test.local": "zone-abc",
 	})
 	runner := &fakeReloadRunner{initSystem: "openrc"}
 
 	res, err := RenewServerCert(context.Background(), RenewCertOptions{
-		ConfigPath:   cfgPath,
-		OutDir:       outDir,
-		IfDue:        true,
-		DirectoryURL: acmeBase + "/directory",
-		CFAPIBaseURL: cfBase,
-		HTTPClient:   client,
-		PollInterval: time.Millisecond,
-		PollTimeout:  5 * time.Second,
-		Runner:       runner,
+		ConfigPath:             cfgPath,
+		OutDir:                 outDir,
+		IfDue:                  true,
+		DirectoryURL:           acmeBase + "/directory",
+		CFAPIBaseURL:           cfBase,
+		HTTPClient:             client,
+		PollInterval:           time.Millisecond,
+		PollTimeout:            5 * time.Second,
+		DNSLookupTXT:           dnsLookup,
+		DNSPropagationInterval: time.Millisecond,
+		DNSPropagationTimeout:  2 * time.Second,
+		Runner:                 runner,
 	})
 	if err != nil {
 		t.Fatalf("RenewServerCert cf-dns01: %v", err)
@@ -501,7 +720,7 @@ func TestRenewServerCertRejectsNonACMEMode(t *testing.T) {
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.json")
 	cfg := config.DefaultServerConfig(config.PresetFull)
-	cfg.Server.Domain = "vpn.example.com"
+	cfg.Server.Domain = "vpn.trew-test.local"
 	cfg.Server.Cert.Mode = config.CertSelfSigned
 	if err := config.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)

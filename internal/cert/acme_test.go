@@ -337,9 +337,19 @@ func (m *mockACME) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		verified := false
 		switch kind {
 		case "http":
-			chalPath := filepath.Join(m.webroot, ".well-known", "acme-challenge", az.token)
-			data, err := os.ReadFile(chalPath)
-			verified = err == nil && strings.TrimSpace(string(data)) == expectedKeyAuth
+			// Verify via a real HTTP GET request against the HTTP-01 challenge handler.
+			chalHandler := NewHTTP01ChallengeHandler(m.webroot)
+			getReq := httptest.NewRequest(http.MethodGet, "/.well-known/acme-challenge/"+az.token, nil)
+			getReq.Host = az.domain
+			getRec := httptest.NewRecorder()
+			chalHandler.ServeHTTP(getRec, getReq)
+			getResp := getRec.Result()
+			data, err := io.ReadAll(getResp.Body)
+			_ = getResp.Body.Close()
+			verified = err == nil &&
+				getResp.StatusCode == http.StatusOK &&
+				strings.HasPrefix(getResp.Header.Get("Content-Type"), "text/plain") &&
+				strings.TrimSpace(string(data)) == expectedKeyAuth
 		case "dns":
 			sum := sha256.Sum256([]byte(expectedKeyAuth))
 			expectedTXT := base64.RawURLEncoding.EncodeToString(sum[:])
@@ -545,10 +555,15 @@ func TestIssueACMEHTTP01(t *testing.T) {
 		t.Fatalf("expected account key perm 0600, got %o", info.Mode().Perm())
 	}
 
-	// HTTP-01 challenge files cleaned up.
+	// HTTP-01 challenge files cleaned up and handler returns 404 afterwards.
 	entries, err := os.ReadDir(filepath.Join(webroot, ".well-known", "acme-challenge"))
 	if err == nil && len(entries) != 0 {
 		t.Fatalf("expected challenge directory cleaned up, found %d files", len(entries))
+	}
+	postRec := httptest.NewRecorder()
+	NewHTTP01ChallengeHandler(webroot).ServeHTTP(postRec, httptest.NewRequest(http.MethodGet, "/.well-known/acme-challenge/tok-ord-1-1", nil))
+	if postRec.Code != http.StatusNotFound {
+		t.Fatalf("expected HTTP 404 after HTTP-01 cleanup, got %d", postRec.Code)
 	}
 }
 
@@ -575,17 +590,35 @@ func TestIssueACMECloudflareDNS01(t *testing.T) {
 		}
 	})
 
+	var lookupCalls int
 	certPEM, keyPEM, err := IssueACME(context.Background(), ACMEOptions{
-		DirectoryURL:   acmeBase + "/directory",
-		Email:          "ops@example.com",
-		AccountKeyPath: acctKey,
-		Domains:        []string{"node1.sub.example.com"},
-		Mode:           "cf-dns01",
-		CFAPIToken:     testTok,
-		CFAPIBaseURL:   cfBase,
-		HTTPClient:     newInMemoryClient(mux),
-		PollInterval:   time.Millisecond,
-		PollTimeout:    5 * time.Second,
+		DirectoryURL:           acmeBase + "/directory",
+		Email:                  "ops@example.com",
+		AccountKeyPath:         acctKey,
+		Domains:                []string{"node1.sub.example.com"},
+		Mode:                   "cf-dns01",
+		CFAPIToken:             testTok,
+		CFAPIBaseURL:           cfBase,
+		HTTPClient:             newInMemoryClient(mux),
+		PollInterval:           time.Millisecond,
+		PollTimeout:            5 * time.Second,
+		DNSPropagationInterval: time.Millisecond,
+		DNSPropagationTimeout:  2 * time.Second,
+		DNSLookupTXT: func(_ context.Context, name string) ([]string, error) {
+			lookupCalls++
+			if lookupCalls < 3 {
+				return nil, nil // simulate propagation delay before visible
+			}
+			cfMock.mu.Lock()
+			defer cfMock.mu.Unlock()
+			var vals []string
+			for _, rec := range cfMock.records {
+				if rec.Type == "TXT" && rec.Name == name {
+					vals = append(vals, rec.Content)
+				}
+			}
+			return vals, nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("IssueACME cf-dns01: %v", err)
@@ -594,6 +627,9 @@ func TestIssueACMECloudflareDNS01(t *testing.T) {
 	st := inspectBytes(certPEM, keyPEM, time.Now().UTC(), "node1.sub.example.com")
 	if !st.Valid || !st.KeyMatched || st.SelfSigned || len(st.MissingHosts) != 0 {
 		t.Fatalf("unexpected issued cert status: %+v", st)
+	}
+	if lookupCalls < 3 {
+		t.Fatalf("expected DNS propagation poller to wait at least 3 lookups, got %d", lookupCalls)
 	}
 	if cfMock.createdCount != 1 || cfMock.deletedCount != 1 {
 		t.Fatalf("expected 1 TXT record created and 1 deleted, got created=%d deleted=%d", cfMock.createdCount, cfMock.deletedCount)
@@ -664,5 +700,46 @@ func TestNeedsRenewal(t *testing.T) {
 				t.Fatalf("NeedsRenewal(%+v, %d) = %v, want %v", tc.st, tc.days, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestIssueACMECloudflareDNSPropagationTimeoutCleansUpTXT(t *testing.T) {
+	tmp := t.TempDir()
+	const tok = "cf-prop-timeout-tok"
+	cfMock := newMockCloudflare(tok, map[string]string{"example.com": "zone-1"})
+	acmeBase := "http://" + "acme.local"
+	cfBase := "http://" + "cf.local/client/v4"
+	mockCA := newMockACME(t, acmeBase, "", cfMock)
+
+	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "cf.local" {
+			cfMock.ServeHTTP(w, r)
+			return
+		}
+		mockCA.ServeHTTP(w, r)
+	})
+
+	_, _, err := IssueACME(context.Background(), ACMEOptions{
+		DirectoryURL:           acmeBase + "/directory",
+		AccountKeyPath:         filepath.Join(tmp, "acct.key"),
+		Domains:                []string{"vpn.example.com"},
+		Mode:                   "cf-dns01",
+		CFAPIToken:             tok,
+		CFAPIBaseURL:           cfBase,
+		HTTPClient:             newInMemoryClient(mux),
+		PollInterval:           time.Millisecond,
+		PollTimeout:            time.Second,
+		DNSPropagationInterval: 5 * time.Millisecond,
+		DNSPropagationTimeout:  20 * time.Millisecond,
+		DNSLookupTXT: func(_ context.Context, _ string) ([]string, error) {
+			return nil, nil // never propagates
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "propagation timed out") {
+		t.Fatalf("expected propagation timeout error, got %v", err)
+	}
+	if cfMock.createdCount != 1 || cfMock.deletedCount != 1 || len(cfMock.records) != 0 {
+		t.Fatalf("expected TXT cleaned up on propagation timeout: created=%d deleted=%d remaining=%d",
+			cfMock.createdCount, cfMock.deletedCount, len(cfMock.records))
 	}
 }

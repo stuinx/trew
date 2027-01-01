@@ -400,6 +400,35 @@ events {
 		}
 		b.WriteString("    }\n")
 	}
+	if s.Cert.Mode == config.CertHTTP01 {
+		var acmeHosts []string
+		seenHost := map[string]bool{}
+		for _, k := range keys {
+			h := strings.TrimSpace(k.host)
+			if h != "" && !seenHost[h] {
+				seenHost[h] = true
+				acmeHosts = append(acmeHosts, h)
+			}
+		}
+		serverName := "_"
+		if len(acmeHosts) > 0 {
+			serverName = strings.Join(acmeHosts, " ")
+		}
+		b.WriteString(fmt.Sprintf(`    server {
+        listen 80;
+        listen [::]:80;
+        server_name %s;
+        location ^~ /.well-known/acme-challenge/ {
+            root %s;
+            default_type "text/plain";
+            try_files $uri =404;
+        }
+        location / {
+            return 301 https://$host$request_uri;
+        }
+    }
+`, serverName, decoy))
+	}
 	b.WriteString("}\n")
 	return b.String()
 }
@@ -433,6 +462,9 @@ func buildUnbound(u config.UnboundConfig) string {
 func buildServerNft(s *config.ServerConfig, routes []httpRoute, reality []config.Inbound, enableHTTP3 bool) string {
 	tcpPorts := map[int]bool{}
 	udpPorts := map[int]bool{}
+	if s.Cert.Mode == config.CertHTTP01 {
+		tcpPorts[80] = true
+	}
 	if s.Preset == config.PresetFull && s.ListenPort > 0 {
 		tcpPorts[s.ListenPort] = true
 		if enableHTTP3 {

@@ -285,6 +285,7 @@ func runServerCert(args []string, stdout, stderr io.Writer) error {
 		force := fs.Bool("force", false, "force ACME renewal even if certificate is not due")
 		days := fs.Int("days", cert.DefaultRenewBeforeDays, "renew threshold in days before expiry")
 		webroot := fs.String("webroot", "", "override HTTP-01 webroot directory")
+		http01Listen := fs.String("http01-listen", ":80", "temporary HTTP-01 bootstrap listen address (ignored if port already in use; empty to disable)")
 		directory := fs.String("directory", "", "override ACME directory URL")
 		cfBase := fs.String("cf-api-base", "", "override Cloudflare API base URL")
 		noReload := fs.Bool("no-reload", false, "skip reloading trew-nginx after installing renewed cert")
@@ -297,7 +298,8 @@ func runServerCert(args []string, stdout, stderr io.Writer) error {
 			IfDue:           *ifDue,
 			Force:           *force,
 			RenewBeforeDays: *days,
-			WebrootDir:      *webroot,
+			WebrootDir:       *webroot,
+			HTTP01ListenAddr: *http01Listen,
 			DirectoryURL:    *directory,
 			CFAPIBaseURL:    *cfBase,
 			NoReload:        *noReload,

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,9 +27,11 @@ import (
 )
 
 const (
-	DefaultRenewBeforeDays = 30
-	defaultPollInterval    = 2 * time.Second
-	defaultPollTimeout     = 90 * time.Second
+	DefaultRenewBeforeDays        = 30
+	defaultPollInterval           = 2 * time.Second
+	defaultPollTimeout            = 90 * time.Second
+	defaultDNSPropagationInterval = 2 * time.Second
+	defaultDNSPropagationTimeout  = 60 * time.Second
 )
 
 var (
@@ -52,17 +55,58 @@ func NeedsRenewal(st Status, renewBeforeDays int) bool {
 
 // ACMEOptions configures an RFC 8555 ACME v2 issuance/renewal run.
 type ACMEOptions struct {
-	DirectoryURL   string
-	Email          string
-	AccountKeyPath string
-	Domains        []string
-	Mode           string // "http-01" | "cf-dns01"
-	WebrootDir     string
-	CFAPIToken     string
-	CFAPIBaseURL   string
-	HTTPClient     *http.Client
-	PollInterval   time.Duration
-	PollTimeout    time.Duration
+	DirectoryURL           string
+	Email                  string
+	AccountKeyPath         string
+	Domains                []string
+	Mode                   string // "http-01" | "cf-dns01"
+	WebrootDir             string
+	// HTTP01ListenAddr optionally starts a temporary built-in HTTP-01 challenge server
+	// (e.g. ":80") for fresh bootstrap when Nginx is not yet running. If the port is
+	// already bound (e.g. by trew-nginx serving /.well-known/acme-challenge/), IssueACME
+	// falls back cleanly to the webroot files served by Nginx.
+	HTTP01ListenAddr       string
+	CFAPIToken             string
+	CFAPIBaseURL           string
+	HTTPClient             *http.Client
+	PollInterval           time.Duration
+	PollTimeout            time.Duration
+	// DNSLookupTXT overrides TXT lookup for DNS-01 propagation verification (default: net.DefaultResolver.LookupTXT).
+	DNSLookupTXT           func(ctx context.Context, name string) ([]string, error)
+	DNSPropagationInterval time.Duration
+	DNSPropagationTimeout  time.Duration
+}
+
+// NewHTTP01ChallengeHandler returns an HTTP handler serving /.well-known/acme-challenge/<token>
+// strictly from webrootDir with path-traversal protection.
+func NewHTTP01ChallengeHandler(webrootDir string) http.Handler {
+	const prefix = "/.well-known/acme-challenge/"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !strings.HasPrefix(r.URL.Path, prefix) {
+			http.NotFound(w, r)
+			return
+		}
+		token := strings.TrimPrefix(r.URL.Path, prefix)
+		if token == "" || strings.ContainsAny(token, "/\\") || token == "." || token == ".." {
+			http.NotFound(w, r)
+			return
+		}
+		filePath := filepath.Join(webrootDir, ".well-known", "acme-challenge", token)
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(data)
+		}
+	})
 }
 
 type acmeDirectory struct {
@@ -162,12 +206,43 @@ func IssueACME(ctx context.Context, opts ACMEOptions) (certPEM, keyPEM []byte, e
 		return nil, nil, fmt.Errorf("acme account key: %w", err)
 	}
 
+	if mode == "http-01" && strings.TrimSpace(opts.HTTP01ListenAddr) != "" {
+		if ln, lerr := net.Listen("tcp", strings.TrimSpace(opts.HTTP01ListenAddr)); lerr == nil {
+			srv := &http.Server{
+				Handler:           NewHTTP01ChallengeHandler(opts.WebrootDir),
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			go func() { _ = srv.Serve(ln) }()
+			defer func() {
+				shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = srv.Shutdown(shutCtx)
+			}()
+		}
+	}
+
+	dnsLookup := opts.DNSLookupTXT
+	if dnsLookup == nil {
+		dnsLookup = net.DefaultResolver.LookupTXT
+	}
+	dnsPropInterval := opts.DNSPropagationInterval
+	if dnsPropInterval <= 0 {
+		dnsPropInterval = defaultDNSPropagationInterval
+	}
+	dnsPropTimeout := opts.DNSPropagationTimeout
+	if dnsPropTimeout <= 0 {
+		dnsPropTimeout = defaultDNSPropagationTimeout
+	}
+
 	c := &acmeClient{
-		http:         httpClient,
-		acctKey:      acctKey,
-		thumbprint:   jwkThumbprint(&acctKey.PublicKey),
-		pollInterval: pollInterval,
-		pollTimeout:  pollTimeout,
+		http:            httpClient,
+		acctKey:         acctKey,
+		thumbprint:      jwkThumbprint(&acctKey.PublicKey),
+		pollInterval:    pollInterval,
+		pollTimeout:     pollTimeout,
+		dnsLookupTXT:    dnsLookup,
+		dnsPropInterval: dnsPropInterval,
+		dnsPropTimeout:  dnsPropTimeout,
 	}
 
 	if err := c.fetchDirectory(ctx, dirURL); err != nil {
@@ -229,14 +304,17 @@ func IssueACME(ctx context.Context, opts ACMEOptions) (certPEM, keyPEM []byte, e
 }
 
 type acmeClient struct {
-	http         *http.Client
-	dir          acmeDirectory
-	acctKey      *ecdsa.PrivateKey
-	kid          string
-	nonce        string
-	thumbprint   string
-	pollInterval time.Duration
-	pollTimeout  time.Duration
+	http            *http.Client
+	dir             acmeDirectory
+	acctKey         *ecdsa.PrivateKey
+	kid             string
+	nonce           string
+	thumbprint      string
+	pollInterval    time.Duration
+	pollTimeout     time.Duration
+	dnsLookupTXT    func(ctx context.Context, name string) ([]string, error)
+	dnsPropInterval time.Duration
+	dnsPropTimeout  time.Duration
 }
 
 func (c *acmeClient) fetchDirectory(ctx context.Context, dirURL string) error {
@@ -474,8 +552,14 @@ func (c *acmeClient) satisfyAuthorization(ctx context.Context, authzURL, mode, w
 			defer cancel()
 			_ = cf.deleteTXTRecord(delCtx, zoneID, recID)
 		}
+		defer cleanup()
+		if err := c.waitForDNSPropagation(ctx, "_acme-challenge."+authz.Identifier.Value, txtVal); err != nil {
+			return err
+		}
 	}
-	defer cleanup()
+	if wantType == "http-01" {
+		defer cleanup()
+	}
 
 	// Notify ACME server that challenge is ready.
 	resp, body, err = c.postJWS(ctx, ch.URL, map[string]any{}, false)
@@ -823,4 +907,33 @@ func VerifyJWSES256(jwsBytes []byte, pub crypto.PublicKey) ([]byte, map[string]a
 		}
 	}
 	return payRaw, prot, nil
+}
+
+func (c *acmeClient) waitForDNSPropagation(ctx context.Context, fqdn, expectedTXT string) error {
+	deadline := time.Now().Add(c.dnsPropTimeout)
+	var lastErr error
+	for {
+		records, err := c.dnsLookupTXT(ctx, fqdn)
+		if err == nil {
+			for _, rec := range records {
+				if strings.TrimSpace(rec) == expectedTXT {
+					return nil
+				}
+			}
+			lastErr = nil
+		} else {
+			lastErr = err
+		}
+		if time.Now().After(deadline) {
+			if lastErr != nil {
+				return fmt.Errorf("acme dns-01 propagation timed out for %s: %w", fqdn, lastErr)
+			}
+			return fmt.Errorf("acme dns-01 propagation timed out for %s: expected TXT record not visible", fqdn)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(c.dnsPropInterval):
+		}
+	}
 }
