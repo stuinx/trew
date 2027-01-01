@@ -84,206 +84,18 @@ svc_stop_all() {
 }
 
 install_units() {
-    log "Installing ${INIT_SYSTEM} service units pointing to ${OUT_DIR}/current ..."
-    local cur="${OUT_DIR}/current"
-    local nginx_bin unbound_bin nft_bin checkconf_bin
-    nginx_bin="$(command -v nginx)"
-    unbound_bin="$(command -v unbound)"
-    checkconf_bin="$(command -v unbound-checkconf)"
-    nft_bin="$(command -v nft || echo /usr/sbin/nft)"
-
+    log "Installing ${INIT_SYSTEM} service units via production renderer (trew server units render) for ${OUT_DIR}/current ..."
+    local svcs=(trew-unbound trew-doh trew-xray trew-rproxys trew-nginx trew-nft)
     if [[ "$INIT_SYSTEM" == "systemd" ]]; then
-        cat > /etc/systemd/system/trew-nginx.service <<UNIT
-[Unit]
-Description=trew standalone Nginx
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=forking
-PIDFile=/run/trew-nginx.pid
-ExecStartPre=${nginx_bin} -t -c ${cur}/nginx/nginx.conf
-ExecStart=${nginx_bin} -c ${cur}/nginx/nginx.conf
-ExecReload=${nginx_bin} -c ${cur}/nginx/nginx.conf -s reload
-ExecStop=${nginx_bin} -c ${cur}/nginx/nginx.conf -s quit
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-
-        cat > /etc/systemd/system/trew-unbound.service <<UNIT
-[Unit]
-Description=trew standalone Unbound DNS resolver
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStartPre=${checkconf_bin} ${cur}/unbound/unbound.conf
-ExecStart=${unbound_bin} -d -c ${cur}/unbound/unbound.conf
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-
-        cat > /etc/systemd/system/trew-xray.service <<UNIT
-[Unit]
-Description=trew Xray Server
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=${XRAY_BIN} run -config ${cur}/xray/config.json
-Restart=on-failure
-RestartSec=3
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-
-        cat > /etc/systemd/system/trew-rproxys.service <<UNIT
-[Unit]
-Description=trew isolated RproxyS Xray tunnel
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=${XRAY_BIN} run -config ${cur}/rproxys/config.json
-Restart=on-failure
-RestartSec=3
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-
-        cat > /etc/systemd/system/trew-doh.service <<UNIT
-[Unit]
-Description=trew built-in DoH (/dq) service
-After=network-online.target trew-unbound.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=${TREW_BIN} _doh --listen 127.0.0.1:8053 --upstream 127.0.0.1:5353
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-
-        cat > /etc/systemd/system/trew-nft.service <<UNIT
-[Unit]
-Description=trew nftables rules (isolated table ip trew)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=${nft_bin} -f ${cur}/nftables/trew.nft
-ExecReload=${nft_bin} -f ${cur}/nftables/trew.nft
-ExecStop=-${nft_bin} delete table ip trew
-
-[Install]
-WantedBy=multi-user.target
-UNIT
+        for s in "${svcs[@]}"; do
+            "$TREW_BIN" server units render --init systemd --out "$OUT_DIR" --service "$s" > "/etc/systemd/system/${s}.service"
+        done
         systemctl daemon-reload
     else
-        cat > /etc/init.d/trew-nginx <<UNIT
-#!/sbin/openrc-run
-name="trew-nginx"
-description="trew standalone Nginx"
-command="${nginx_bin}"
-command_args="-c ${cur}/nginx/nginx.conf"
-pidfile="/run/trew-nginx.pid"
-extra_started_commands="reload"
-
-depend() { need net; }
-start_pre() { ${nginx_bin} -t -c ${cur}/nginx/nginx.conf; }
-reload() {
-    ebegin "Reloading trew-nginx"
-    ${nginx_bin} -c ${cur}/nginx/nginx.conf -s reload
-    eend \$?
-}
-UNIT
-
-        cat > /etc/init.d/trew-unbound <<UNIT
-#!/sbin/openrc-run
-name="trew-unbound"
-description="trew standalone Unbound DNS resolver"
-command="${unbound_bin}"
-command_args="-d -c ${cur}/unbound/unbound.conf"
-command_background=true
-pidfile="/run/trew-unbound.pid"
-
-depend() { need net; }
-start_pre() { ${checkconf_bin} ${cur}/unbound/unbound.conf; }
-UNIT
-
-        cat > /etc/init.d/trew-xray <<UNIT
-#!/sbin/openrc-run
-name="trew-xray"
-description="trew Xray Server"
-command="${XRAY_BIN}"
-command_args="run -config ${cur}/xray/config.json"
-command_background=true
-pidfile="/run/trew-xray.pid"
-
-depend() { need net; }
-UNIT
-
-        cat > /etc/init.d/trew-rproxys <<UNIT
-#!/sbin/openrc-run
-name="trew-rproxys"
-description="trew isolated RproxyS Xray tunnel"
-command="${XRAY_BIN}"
-command_args="run -config ${cur}/rproxys/config.json"
-command_background=true
-pidfile="/run/trew-rproxys.pid"
-
-depend() { need net; }
-UNIT
-
-        cat > /etc/init.d/trew-doh <<UNIT
-#!/sbin/openrc-run
-name="trew-doh"
-description="trew built-in DoH (/dq) service"
-command="${TREW_BIN}"
-command_args="_doh --listen 127.0.0.1:8053 --upstream 127.0.0.1:5353"
-command_background=true
-pidfile="/run/trew-doh.pid"
-
-depend() { need net; }
-UNIT
-
-        cat > /etc/init.d/trew-nft <<UNIT
-#!/sbin/openrc-run
-name="trew-nft"
-description="trew nftables rules (isolated table ip trew)"
-
-depend() { need net; }
-start() {
-    ebegin "Loading trew nftables rules"
-    ${nft_bin} -f ${cur}/nftables/trew.nft
-    eend \$?
-}
-stop() {
-    ebegin "Removing trew nftables table"
-    ${nft_bin} delete table ip trew 2>/dev/null || true
-    eend 0
-}
-UNIT
-        chmod +x /etc/init.d/trew-nginx /etc/init.d/trew-unbound /etc/init.d/trew-xray \
-            /etc/init.d/trew-rproxys /etc/init.d/trew-doh /etc/init.d/trew-nft
+        for s in "${svcs[@]}"; do
+            "$TREW_BIN" server units render --init openrc --out "$OUT_DIR" --service "$s" > "/etc/init.d/${s}"
+            chmod +x "/etc/init.d/${s}"
+        done
     fi
 }
 
@@ -401,7 +213,7 @@ path, domain, xhttp_path = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(path) as f:
     cfg = json.load(f)
 cfg["server"]["domain"] = domain
-cfg["server"]["cert"]["mode"] = "manual"
+cfg["server"]["cert"]["mode"] = "self-signed"
 for inb in cfg["server"]["inbounds"]:
     if inb.get("id") == "main":
         inb["path"] = xhttp_path
@@ -658,7 +470,7 @@ update_config_domain "$DOMAIN_A"
     --share-main-port --listen-port 443 --reality-target "${REALITY_HOST}:${REALITY_DEST_PORT}" >/dev/null
 "$TREW_BIN" server node add --config "$CFG_PATH" --id vmess-shared --protocol vmess-ws \
     --path "$VMESS_PATH" >/dev/null
-"$TREW_BIN" server cert self-signed --config "$CFG_PATH" --out "$OUT_DIR" >/dev/null
+"$TREW_BIN" server cert self-signed --config "$CFG_PATH" --out "$OUT_DIR" --hosts "${DOMAIN_A},${DOMAIN_B},${DOMAIN_C}" >/dev/null
 "$TREW_BIN" validate --config "$CFG_PATH" >/dev/null
 
 # Step 2: Apply A (first apply: no .prev, applied-config.json == A).
@@ -675,7 +487,7 @@ verify_xray_dataplane "$DOMAIN_A"
 
 # Step 3: Apply B (.prev == A, applied-config.json == B).
 update_config_domain "$DOMAIN_B"
-"$TREW_BIN" server cert self-signed --config "$CFG_PATH" --out "$OUT_DIR" >/dev/null
+"$TREW_BIN" server cert self-signed --config "$CFG_PATH" --out "$OUT_DIR" --hosts "${DOMAIN_A},${DOMAIN_B},${DOMAIN_C}" >/dev/null
 "$TREW_BIN" apply --config "$CFG_PATH" --out "$OUT_DIR" >/dev/null
 REL_B="$(readlink "${OUT_DIR}/current")"
 [[ "$REL_B" != "$REL_A" ]] || fail "current symlink did not switch on Apply B"
@@ -703,7 +515,7 @@ python3 - "$CFG_PATH" <<'PY'
 import json, sys
 p = sys.argv[1]
 cfg = json.load(open(p))
-cfg["server"]["cert"]["cert_file"] = "/nonexistent/trew-bad-cert.pem"
+cfg["server"]["cert"]["cert_path"] = "/nonexistent/trew-bad-cert.pem"
 json.dump(cfg, open(p, "w"), indent=2)
 PY
 if "$TREW_BIN" apply --config "$CFG_PATH" --out "$OUT_DIR" >/dev/null 2>&1; then
@@ -719,7 +531,7 @@ pass "offline validation failure left symlink, snapshots, and live services unto
 # Step 6: Fault recovery drill 2 — partial startup failure on trew-nginx must auto-rollback.
 log "Running controlled partial-startup failure recovery drill..."
 update_config_domain "$DOMAIN_C"
-"$TREW_BIN" server cert self-signed --config "$CFG_PATH" --out "$OUT_DIR" >/dev/null
+"$TREW_BIN" server cert self-signed --config "$CFG_PATH" --out "$OUT_DIR" --hosts "${DOMAIN_A},${DOMAIN_B},${DOMAIN_C}" >/dev/null
 
 if [[ "$INIT_SYSTEM" == "systemd" ]]; then
     systemctl mask trew-nginx >/dev/null 2>&1

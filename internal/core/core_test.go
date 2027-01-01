@@ -135,3 +135,21 @@ func TestServerCertSelfSignedImportAndInspect(t *testing.T) {
 		t.Fatalf("expected cert mode pem after import, got %+v err=%v", updatedCfg, err)
 	}
 }
+
+func TestRunServerUnitsRender(t *testing.T) {
+	var out, errBuf strings.Builder
+	if err := RunServer([]string{"units", "render", "--init", "systemd", "--service", "trew-nginx", "--out", "/tmp/trew-out"}, &out, &errBuf); err != nil {
+		t.Fatalf("systemd render failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "ExecStart=/usr/sbin/nginx -c /tmp/trew-out/current/nginx/nginx.conf") {
+		t.Fatalf("unexpected systemd unit output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := RunServer([]string{"units", "render", "--init", "openrc", "--service", "trew-doh", "--out", "/tmp/trew-out"}, &out, &errBuf); err != nil {
+		t.Fatalf("openrc render failed: %v", err)
+	}
+	if !strings.HasPrefix(out.String(), "#!/sbin/openrc-run") || !strings.Contains(out.String(), "_doh --listen 127.0.0.1:8053") {
+		t.Fatalf("unexpected openrc unit output:\n%s", out.String())
+	}
+}

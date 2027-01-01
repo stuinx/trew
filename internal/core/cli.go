@@ -74,19 +74,54 @@ func RunInit(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-// RunServer dispatches `trew server node|cert ...`.
+// RunServer dispatches `trew server node|cert|units ...`.
 func RunServer(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: trew server node|cert <action> [flags]")
+		return errors.New("usage: trew server node|cert|units <action> [flags]")
 	}
 	switch args[0] {
 	case "node":
 		return runServerNode(args[1:], stdout, stderr)
 	case "cert":
 		return runServerCert(args[1:], stdout, stderr)
+	case "units":
+		return runServerUnits(args[1:], stdout, stderr)
 	default:
-		return fmt.Errorf("unknown server subcommand %q (expected node|cert)", args[0])
+		return fmt.Errorf("unknown server subcommand %q (expected node|cert|units)", args[0])
 	}
+}
+
+func runServerUnits(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 || args[0] != "render" {
+		return errors.New("usage: trew server units render --init systemd|openrc --service <name> [--out DIR]")
+	}
+	fs := newFS("server units render", stderr)
+	initSys := fs.String("init", sys.InitSystemd, "init system: systemd|openrc")
+	service := fs.String("service", "", "service name (e.g. trew-nginx)")
+	outDir := fs.String("out", sys.DefaultOutDir, "runtime output directory")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*service) == "" {
+		return errors.New("--service is required")
+	}
+	var (
+		content string
+		err     error
+	)
+	switch strings.TrimSpace(*initSys) {
+	case sys.InitSystemd:
+		content, err = sys.RenderSystemdUnit(*service, *outDir)
+	case sys.InitOpenRC:
+		content, err = sys.RenderOpenRCScript(*service, *outDir)
+	default:
+		return fmt.Errorf("unsupported init system %q (expected systemd|openrc)", *initSys)
+	}
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(stdout, content)
+	return err
 }
 
 func runServerNode(args []string, stdout, stderr io.Writer) error {
