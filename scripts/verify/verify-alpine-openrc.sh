@@ -23,7 +23,7 @@ if ! command -v rc-service >/dev/null 2>&1; then
 fi
 
 if [ "${INSTALL_DEPS:-0}" = "1" ]; then
-    apk add --no-cache bash nginx nginx-mod-stream unbound nftables openssl python3 ca-certificates
+    apk add --no-cache bash nginx nginx-mod-stream unbound nftables openssl python3 ca-certificates iproute2
 fi
 
 if ! command -v bash >/dev/null 2>&1; then
@@ -32,4 +32,4 @@ if ! command -v bash >/dev/null 2>&1; then
 fi
 
 export INIT_SYSTEM="openrc"
-exec bash "${SCRIPT_DIR}/verify-server-common.sh"
+exec bash "${SCRIPT_DIR}/verify-server-common.sh" "$@"

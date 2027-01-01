@@ -25,8 +25,8 @@ fi
 if [[ "${INSTALL_DEPS:-0}" == "1" ]]; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq nginx libnginx-mod-stream unbound nftables openssl python3 ca-certificates
+    apt-get install -y -qq nginx libnginx-mod-stream unbound nftables openssl python3 ca-certificates iproute2
 fi
 
 export INIT_SYSTEM="systemd"
-exec bash "${SCRIPT_DIR}/verify-server-common.sh"
+exec bash "${SCRIPT_DIR}/verify-server-common.sh" "$@"

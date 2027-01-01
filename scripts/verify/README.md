@@ -53,3 +53,24 @@ apparmor_parser -r /etc/apparmor.d/usr.sbin.unbound
 # 3. Re-verify
 trew server apparmor check --out /var/lib/trew
 ```
+
+## Per-Protocol Independent Selection & TEST-NET Echo (`192.0.2.188`)
+
+Xray 26.12.22+ `freedom` outbound blocks loopback destinations (`127.0.0.1`) by default.
+To keep that protection intact during verification, `verify-server-common.sh` temporarily adds
+`192.0.2.188/32` (RFC 5737 TEST-NET-1, overridable via `--echo-host` / `ECHO_HOST`) onto `lo`,
+binds the local echo/upload test server exclusively to `192.0.2.188:18080`, and removes the
+temporary address in the `EXIT/INT/TERM` `trap` handler.
+
+Both entrypoint scripts forward CLI flags to `verify-server-common.sh`:
+
+```bash
+# Run a single protocol quickly (Apply A + DoH + selected protocol only)
+./scripts/verify/verify-debian13-systemd.sh --protocols vmess --dataplane-only
+./scripts/verify/verify-debian13-systemd.sh --protocols reality --dataplane-only
+./scripts/verify/verify-alpine-openrc.sh --protocols xhttp --dataplane-only
+
+# Run multiple protocols or full suite (Apply A/B, Rollback, Fault Drills)
+./scripts/verify/verify-debian13-systemd.sh --protocols reality,vmess
+./scripts/verify/verify-alpine-openrc.sh --protocols all
+```

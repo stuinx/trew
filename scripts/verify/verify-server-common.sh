@@ -16,14 +16,67 @@ DOMAIN_B="trew-test-b.local"
 DOMAIN_C="trew-test-c.local"
 REALITY_HOST="reality.trew-test.local"
 REALITY_DEST_PORT="18443"
-UPLOAD_PORT="18080"
+ECHO_HOST="${ECHO_HOST:-192.0.2.188}"
+UPLOAD_PORT="${UPLOAD_PORT:-18080}"
 VMESS_PATH="/vmess-verify"
 XHTTP_PATH="/xhttp-verify"
+VERIFY_PROTOCOLS="${VERIFY_PROTOCOLS:-all}"
+DATAPLANE_ONLY="${DATAPLANE_ONLY:-0}"
 
 PIDS=()
 HOSTS_BACKUP=""
 MASKED_NGINX=0
 CHMOD_NGINX=0
+ADDED_ECHO_IP=0
+
+usage() {
+    cat <<'USAGE'
+Usage: verify-server-common.sh [options]
+Options:
+  --protocols LIST   Comma-separated protocols to test: all, xhttp, reality, vmess (or vmess-ws), none
+                     (env: VERIFY_PROTOCOLS, default: all)
+  --dataplane-only   Run Apply A + DoH + selected dataplane protocols only (skip Apply B / rollback / drills)
+                     (env: DATAPLANE_ONLY=1)
+  --echo-host IP     TEST-NET IP temporarily bound on lo for echo server (default: 192.0.2.188)
+  -h, --help         Show this help
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --protocols)
+            [[ $# -ge 2 ]] || { echo "error: --protocols requires an argument" >&2; exit 2; }
+            VERIFY_PROTOCOLS="$2"
+            shift 2
+            ;;
+        --protocols=*)
+            VERIFY_PROTOCOLS="${1#*=}"
+            shift
+            ;;
+        --dataplane-only)
+            DATAPLANE_ONLY=1
+            shift
+            ;;
+        --echo-host)
+            [[ $# -ge 2 ]] || { echo "error: --echo-host requires an argument" >&2; exit 2; }
+            ECHO_HOST="$2"
+            shift 2
+            ;;
+        --echo-host=*)
+            ECHO_HOST="${1#*=}"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "error: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
 
 log()  { printf '[verify] %s\n' "$*"; }
 pass() { printf '[PASS]   %s\n' "$*"; }
@@ -40,6 +93,9 @@ cleanup() {
     fi
     if [[ "$CHMOD_NGINX" -eq 1 && "$INIT_SYSTEM" == "openrc" ]]; then
         chmod +x /etc/init.d/trew-nginx 2>/dev/null || true
+    fi
+    if [[ "$ADDED_ECHO_IP" -eq 1 ]]; then
+        ip addr del "${ECHO_HOST}/32" dev lo >/dev/null 2>&1 || true
     fi
     if [[ -n "$HOSTS_BACKUP" && -f "$HOSTS_BACKUP" ]]; then
         cp "$HOSTS_BACKUP" /etc/hosts 2>/dev/null || true
@@ -59,9 +115,54 @@ if [[ "$INIT_SYSTEM" != "systemd" && "$INIT_SYSTEM" != "openrc" ]]; then
     fail "INIT_SYSTEM must be 'systemd' or 'openrc' (got '${INIT_SYSTEM}')"
 fi
 
-for bin in "$TREW_BIN" "$XRAY_BIN" nginx unbound unbound-checkconf openssl python3; do
+for bin in "$TREW_BIN" "$XRAY_BIN" nginx unbound unbound-checkconf openssl python3 ip; do
     command -v "$bin" >/dev/null 2>&1 || fail "missing required binary: $bin"
 done
+
+normalize_protocols() {
+    local raw="$1"
+    local out=()
+    local IFS=','
+    local item
+    for item in $raw; do
+        item="${item,,}"
+        item="${item//[[:space:]]/}"
+        case "$item" in
+            "") continue ;;
+            all)
+                echo "xhttp,reality,vmess"
+                return 0
+                ;;
+            none)
+                echo ""
+                return 0
+                ;;
+            xhttp|xhttp-stream-up)
+                out+=("xhttp")
+                ;;
+            reality|shared-reality)
+                out+=("reality")
+                ;;
+            vmess|vmess-ws|same-port-vmess)
+                out+=("vmess")
+                ;;
+            *)
+                fail "unknown protocol in --protocols: '${item}' (expected: all, xhttp, reality, vmess, none)"
+                ;;
+        esac
+    done
+    local joined=""
+    for item in "${out[@]:-}"; do
+        if [[ -z "$joined" ]]; then
+            joined="$item"
+        elif [[ ",${joined}," != *",${item},"* ]]; then
+            joined="${joined},${item}"
+        fi
+    done
+    echo "$joined"
+}
+
+SELECTED_PROTOCOLS="$(normalize_protocols "$VERIFY_PROTOCOLS")"
 
 svc_is_active() {
     local svc="$1"
@@ -116,7 +217,8 @@ HOSTS
 
     cat > "${WORK_ROOT}/helpers/reality_dest.py" <<'PY'
 import http.server, ssl, sys
-port = int(sys.argv[1])
+bind_host = sys.argv[1]
+port = int(sys.argv[2])
 cert, key = sys.argv[2], sys.argv[3]
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -128,6 +230,11 @@ class H(http.server.BaseHTTPRequestHandler):
         pass
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+try:
+    ctx.set_alpn_protocols(["h2", "http/1.1"])
+except (AttributeError, NotImplementedError):
+    pass
 ctx.load_cert_chain(certfile=cert, keyfile=key)
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 srv.serve_forever()
@@ -221,9 +328,15 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+http.server.ThreadingHTTPServer((bind_host, port), H).serve_forever()
 PY
-    python3 "${WORK_ROOT}/helpers/upload_srv.py" "$UPLOAD_PORT" &
+    # Bind temporary RFC 5737 TEST-NET-1 address on lo so Xray freedom default loopback
+    # protection remains intact while isolated test traffic reaches the local echo server.
+    if ! ip -4 addr show dev lo | grep -qw "${ECHO_HOST}/32"; then
+        ip addr add "${ECHO_HOST}/32" dev lo
+        ADDED_ECHO_IP=1
+    fi
+    python3 "${WORK_ROOT}/helpers/upload_srv.py" "$ECHO_HOST" "$UPLOAD_PORT" &
     PIDS+=("$!")
     sleep 0.5
 }
@@ -308,15 +421,21 @@ PY
 
 verify_xray_dataplane() {
     local domain="$1"
+    if [[ -z "$SELECTED_PROTOCOLS" ]]; then
+        log "Skipping Xray dataplane checks (--protocols none)"
+        return 0
+    fi
+    log "Running Xray dataplane protocols=[${SELECTED_PROTOCOLS}] against echo ${ECHO_HOST}:${UPLOAD_PORT} ..."
     # Runs real Xray 26.12.22+ clients (flat VLESS/VMess settings, pinnedPeerCertSha256,
-    # REALITY password) with client `xray run -test`, redacted diagnostics, per-protocol PASS,
-    # and incremental chunk arrival verification for xhttp stream-up. Never prints secrets.
-    python3 - "$CFG_PATH" "$XRAY_BIN" "$WORK_ROOT" "$domain" "$REALITY_HOST" "$UPLOAD_PORT" <<'PY'
+    # REALITY password + xtls-rprx-vision flow) with client `xray run -test`, redacted diagnostics,
+    # per-protocol independent selection & PASS, and incremental chunk arrival verification for xhttp.
+    python3 - "$CFG_PATH" "$XRAY_BIN" "$WORK_ROOT" "$domain" "$REALITY_HOST" "$ECHO_HOST" "$UPLOAD_PORT" "$SELECTED_PROTOCOLS" <<'PY'
 import hashlib, json, os, socket, ssl, struct, subprocess, sys, time
 
-cfg_path, xray_bin, work_root, domain, reality_host, upload_port = (
-    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6])
+cfg_path, xray_bin, work_root, domain, reality_host, echo_host, upload_port, selected_csv = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], int(sys.argv[7]), sys.argv[8]
 )
+selected = [p for p in selected_csv.split(",") if p]
 with open(cfg_path) as f:
     cfg = json.load(f)
 
@@ -349,8 +468,8 @@ def redact(text):
         out = out.replace(s, "<REDACTED>")
     return out.strip()
 
-clients = [
-    ("xhttp-stream-up", 10801, {
+all_clients = [
+    ("xhttp", "xhttp-stream-up", 10801, {
         "log": {"loglevel": "warning"},
         "inbounds": [{"listen": "127.0.0.1", "port": 10801, "protocol": "socks", "settings": {"udp": False}}],
         "outbounds": [{
@@ -376,7 +495,7 @@ clients = [
             },
         }],
     }),
-    ("shared-reality", 10802, {
+    ("reality", "shared-reality", 10802, {
         "log": {"loglevel": "warning"},
         "inbounds": [{"listen": "127.0.0.1", "port": 10802, "protocol": "socks", "settings": {"udp": False}}],
         "outbounds": [{
@@ -386,6 +505,7 @@ clients = [
                 "port": 443,
                 "id": reality_in["uuid"],
                 "encryption": "none",
+                "flow": "xtls-rprx-vision",
             },
             "streamSettings": {
                 "network": "tcp",
@@ -399,7 +519,7 @@ clients = [
             },
         }],
     }),
-    ("same-port-vmess", 10803, {
+    ("vmess", "same-port-vmess", 10803, {
         "log": {"loglevel": "warning"},
         "inbounds": [{"listen": "127.0.0.1", "port": 10803, "protocol": "socks", "settings": {"udp": False}}],
         "outbounds": [{
@@ -425,6 +545,7 @@ clients = [
         }],
     }),
 ]
+clients = [(name, port, ccfg) for key, name, port, ccfg in all_clients if key in selected]
 
 def socks5_connect(socks_port, target_host, target_port):
     s = socket.create_connection(("127.0.0.1", socks_port), timeout=15)
@@ -478,7 +599,7 @@ try:
             raise SystemExit(
                 f"client [{name}] xray run -test failed (rc={chk.returncode}):\n{redact(chk.stdout)}"
             )
-    print("[PASS]   client fixtures passed xray run -test (xhttp-stream-up, shared-reality, same-port-vmess)", flush=True)
+    print(f"[PASS]   client fixtures passed xray run -test ({", ".join(name for name, _, _ in clients)})", flush=True)
 
     # Step B: Start all 3 client instances with captured log files for redacted diagnostics.
     for name, port, _ in clients:
@@ -514,71 +635,74 @@ try:
         diag = redact(open(lpath).read())
         raise SystemExit(f"client [{name}] {reason}\n--- redacted client log ---\n{diag}")
 
-    # Protocol 1/3: VLESS + XHTTP (stream-up) sustained chunked upload + SHA-256 + incremental arrival.
-    try:
-        s = socks5_connect(10801, "127.0.0.1", upload_port)
-        s.sendall(
-            f"POST /upload HTTP/1.1\r\nHost: 127.0.0.1:{upload_port}\r\n"
-            f"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n".encode()
-        )
-        h = hashlib.sha256()
-        total_sent = 0
-        for _ in range(8):
-            payload = os.urandom(256 * 1024)
-            h.update(payload)
-            total_sent += len(payload)
-            s.sendall(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
-            time.sleep(0.20)
-        s.sendall(b"0\r\n\r\n")
-        status, body = read_http_response(s)
-        s.close()
-        if "200" not in status:
-            fail_with_diag("xhttp-stream-up", f"upload HTTP error: {status}")
-        res = json.loads(body.decode())
-        if res.get("bytes") != total_sent or res.get("sha256") != h.hexdigest():
-            fail_with_diag("xhttp-stream-up", f"hash/size mismatch: got={res} want_bytes={total_sent}")
-        if res.get("elapsed_ms", 0) < 500 or res.get("distinct_100ms_slots", 0) < 4:
-            fail_with_diag(
-                "xhttp-stream-up",
-                f"upload appears buffered instead of incremental streaming: elapsed_ms={res.get('elapsed_ms')} slots={res.get('distinct_100ms_slots')}",
+    # Protocol: VLESS + XHTTP (stream-up) sustained chunked upload + SHA-256 + incremental arrival.
+    if "xhttp" in selected:
+        try:
+            s = socks5_connect(10801, echo_host, upload_port)
+            s.sendall(
+                f"POST /upload HTTP/1.1\r\nHost: {echo_host}:{upload_port}\r\n"
+                f"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n".encode()
             )
-        print(
-            f"[PASS]   protocol 1/3: VLESS+XHTTP (stream-up) verified "
-            f"(bytes={total_sent}, sha256=match, elapsed_ms={res['elapsed_ms']}, slots={res['distinct_100ms_slots']})",
-            flush=True,
-        )
-    except SystemExit:
-        raise
-    except Exception as exc:
-        fail_with_diag("xhttp-stream-up", f"exception: {exc}")
+            h = hashlib.sha256()
+            total_sent = 0
+            for _ in range(8):
+                payload = os.urandom(256 * 1024)
+                h.update(payload)
+                total_sent += len(payload)
+                s.sendall(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
+                time.sleep(0.20)
+            s.sendall(b"0\r\n\r\n")
+            status, body = read_http_response(s)
+            s.close()
+            if "200" not in status:
+                fail_with_diag("xhttp-stream-up", f"upload HTTP error: {status}")
+            res = json.loads(body.decode())
+            if res.get("bytes") != total_sent or res.get("sha256") != h.hexdigest():
+                fail_with_diag("xhttp-stream-up", f"hash/size mismatch: got={res} want_bytes={total_sent}")
+            if res.get("elapsed_ms", 0) < 500 or res.get("distinct_100ms_slots", 0) < 4:
+                fail_with_diag(
+                    "xhttp-stream-up",
+                    f"upload appears buffered instead of incremental streaming: elapsed_ms={res.get('elapsed_ms')} slots={res.get('distinct_100ms_slots')}",
+                )
+            print(
+                f"[PASS]   protocol [xhttp]: VLESS+XHTTP (stream-up) verified "
+                f"(bytes={total_sent}, sha256=match, elapsed_ms={res['elapsed_ms']}, slots={res['distinct_100ms_slots']})",
+                flush=True,
+            )
+        except SystemExit:
+            raise
+        except Exception as exc:
+            fail_with_diag("xhttp-stream-up", f"exception: {exc}")
 
-    # Protocol 2/3: Shared REALITY on port 443.
-    try:
-        s = socks5_connect(10802, "127.0.0.1", upload_port)
-        s.sendall(f"GET /ping HTTP/1.1\r\nHost: 127.0.0.1:{upload_port}\r\nConnection: close\r\n\r\n".encode())
-        status, body = read_http_response(s)
-        s.close()
-        if "200" not in status or b"pong" not in body:
-            fail_with_diag("shared-reality", f"ping failed: {status} {body!r}")
-        print("[PASS]   protocol 2/3: VLESS+REALITY (shared :443) verified", flush=True)
-    except SystemExit:
-        raise
-    except Exception as exc:
-        fail_with_diag("shared-reality", f"exception: {exc}")
+    # Protocol: Shared REALITY on port 443.
+    if "reality" in selected:
+        try:
+            s = socks5_connect(10802, echo_host, upload_port)
+            s.sendall(f"GET /ping HTTP/1.1\r\nHost: {echo_host}:{upload_port}\r\nConnection: close\r\n\r\n".encode())
+            status, body = read_http_response(s)
+            s.close()
+            if "200" not in status or b"pong" not in body:
+                fail_with_diag("shared-reality", f"ping failed: {status} {body!r}")
+            print("[PASS]   protocol [reality]: VLESS+REALITY (shared :443, xtls-rprx-vision) verified", flush=True)
+        except SystemExit:
+            raise
+        except Exception as exc:
+            fail_with_diag("shared-reality", f"exception: {exc}")
 
-    # Protocol 3/3: Same-port VMess-WS on port 443.
-    try:
-        s = socks5_connect(10803, "127.0.0.1", upload_port)
-        s.sendall(f"GET /ping HTTP/1.1\r\nHost: 127.0.0.1:{upload_port}\r\nConnection: close\r\n\r\n".encode())
-        status, body = read_http_response(s)
-        s.close()
-        if "200" not in status or b"pong" not in body:
-            fail_with_diag("same-port-vmess", f"ping failed: {status} {body!r}")
-        print("[PASS]   protocol 3/3: VMess+WS (same-port :443) verified", flush=True)
-    except SystemExit:
-        raise
-    except Exception as exc:
-        fail_with_diag("same-port-vmess", f"exception: {exc}")
+    # Protocol: Same-port VMess-WS on port 443.
+    if "vmess" in selected:
+        try:
+            s = socks5_connect(10803, echo_host, upload_port)
+            s.sendall(f"GET /ping HTTP/1.1\r\nHost: {echo_host}:{upload_port}\r\nConnection: close\r\n\r\n".encode())
+            status, body = read_http_response(s)
+            s.close()
+            if "200" not in status or b"pong" not in body:
+                fail_with_diag("same-port-vmess", f"ping failed: {status} {body!r}")
+            print("[PASS]   protocol [vmess]: VMess+WS (same-port :443) verified", flush=True)
+        except SystemExit:
+            raise
+        except Exception as exc:
+            fail_with_diag("same-port-vmess", f"exception: {exc}")
 finally:
     for _, _, p in procs:
         p.terminate()
@@ -627,6 +751,11 @@ run_offline_validators_on_current
 assert_services_running
 verify_doh "$DOMAIN_A"
 verify_xray_dataplane "$DOMAIN_A"
+
+if [[ "$DATAPLANE_ONLY" == "1" ]]; then
+    pass "DATAPLANE-ONLY VERIFICATION PASSED (${INIT_SYSTEM}, protocols=${SELECTED_PROTOCOLS})"
+    exit 0
+fi
 
 # Step 3: Apply B (.prev == A, applied-config.json == B).
 update_config_domain "$DOMAIN_B"
