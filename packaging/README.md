@@ -30,18 +30,19 @@ trew web --config /etc/trew/config.json --listen 127.0.0.1:8443 \
 
 Sign in as `admin`. The download contains the complete configuration and may contain credentials. Client DNS entries are served from the running DNS worker's in-memory ring over a private Unix socket. The Web process needs access to the runtime directory and configuration. Dedicated HTTPS serving works for both roles.
 
-## Guided Server First-Install (`--setup` and `trew setup`)
+## Guided first install
 
-For a one-command interactive Server (`full`) first install, pass `--setup` to the installer (including via Bash process substitution from a pinned release):
+Run the command as root in an interactive terminal. Use `-s` for Server or `-c` for Client.
 
-```sh
-bash <(wget -qO- "<RELEASE_BASE_URL>/install.sh") --setup --mirror "<RELEASE_BASE_URL>"
+```bash
+bash <(wget -qO- https://github.com/stuinx/trew/releases/latest/download/install.sh) -s
 ```
 
 - When invoked via process substitution (`/dev/fd/N`), `install.sh` requires `install.sh` to be listed in `SHA256SUMS` and verifies it from the selected release source before replacing any installed binary or saving `/usr/local/lib/trew/install.sh`; if `install.sh` is missing from `SHA256SUMS` or fails verification, installation aborts without touching existing binaries. Regular-file offline invocations (e.g. `sh packaging/install.sh --offline-dir ...`) continue to copy the local script directly even when `SHA256SUMS` omits `install.sh`.
-- `--check`, `--update`, and plain `--offline-dir` installs without `--setup` stay completely non-interactive.
+- The installer opens a setup wizard only when given `-s` (also `--setup`) or `-c`. The `--check` and `--update` modes remain non-interactive.
 - `trew setup` walks through domain, actual listen port, public NAT port, and TLS certificate mode (ACME HTTP-01, existing PEM, or self-signed), writes `/etc/trew/config.json` atomically without clobbering existing files only after confirmation, applies services, prints the explicit `trew server node export` command without echoing credentials by default, and automatically enters `trew menu` when running in an interactive TTY.
-- If `/etc/trew/config.json` already exists, `trew setup` opens `trew menu` without overwriting existing configuration. In an interactive TTY, bare `trew` opens `trew menu` only when both `/etc/trew/config.json` and `/var/lib/trew/applied-config.json` exist; if `config.json` exists but has not been applied yet, bare `trew` prompts you to finish certificate setup or run `trew apply` (or run `trew menu` explicitly) and prints CLI help instead. Non-TTY invocations of bare `trew` always print CLI help.
+- `trew setup --role client` saves the LAN settings and optionally imports a local file with one node link per line. In the menu, choose **5** to apply the configuration and take over network traffic. Verify connectivity, then choose **6** to confirm. An unconfirmed takeover is recovered automatically after 60 seconds. Choose **7** for immediate recovery.
+- With an existing configuration for the selected role, setup opens its management menu and preserves the file. Running `trew` in a terminal also opens the menu when a configuration exists, including before the first apply. Running it without a terminal prints CLI help.
 
 ### Reproducing Process Substitution Verification Offline
 
@@ -51,6 +52,6 @@ Prepare an offline release directory containing `SHA256SUMS`, `trew-linux-<arch>
 # Dry-run checksum verification via process substitution (zero prompts):
 bash <(cat packaging/install.sh) --check --offline-dir /path/to/offline-release
 
-# Full local install + guided setup via process substitution (verifies /dev/fd/$0 re-fetch + SHA256SUMS):
-bash <(cat packaging/install.sh) --setup --offline-dir /path/to/offline-release
+# Full local install + guided Server setup. Use -c in a separate VM for Client.
+bash <(cat packaging/install.sh) -s --offline-dir /path/to/offline-release
 ```

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 
 	"github.com/stuinx/trew/internal/config"
@@ -37,14 +36,8 @@ func main() {
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		if isInteractiveTermFn(stdin, stdout) {
-			_, cfgErr := os.Stat(defaultMenuConfigLoc)
-			_, appliedErr := os.Stat(filepath.Join(defaultMenuOutDir, sys.AppliedConfigFilename))
-			if cfgErr == nil && appliedErr == nil {
+			if _, err := os.Stat(defaultMenuConfigLoc); err == nil {
 				return core.RunMenu([]string{"--config", defaultMenuConfigLoc, "--out", defaultMenuOutDir}, stdin, stdout, stderr)
-			}
-			if cfgErr == nil && appliedErr != nil {
-				fmt.Fprintf(stdout, "检测到配置文件 %s 但尚未完成应用（缺少 %s）；请先修复证书或运行 trew apply，或显式运行 trew menu。\n\n",
-					defaultMenuConfigLoc, filepath.Join(defaultMenuOutDir, sys.AppliedConfigFilename))
 			}
 		}
 		printUsage(stdout)
@@ -101,7 +94,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage: trew <command> [flags]
 
 Commands:
-  setup      Interactive Chinese first-install wizard for Server (full)
+  setup      Interactive first-install wizard [--role server|client]
   menu       Interactive status and operations
   web        Serve the embedded HTTPS administration panel
   update     Run the installed release updater

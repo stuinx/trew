@@ -2,71 +2,17 @@ package core
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"time"
 
-	"github.com/stuinx/trew/internal/menu"
 	"github.com/stuinx/trew/internal/sys"
 )
 
 const releaseInstaller = "/usr/local/lib/trew/install.sh"
-
-func RunMenu(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	fs := newFS("menu", stderr)
-	cfg := fs.String("config", DefaultConfigPath, "path to config.json")
-	out := fs.String("out", sys.DefaultOutDir, "runtime output directory")
-	noColor := fs.Bool("no-color", false, "disable ANSI colors")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	color := false
-	if terminal, ok := stdout.(*os.File); ok && !*noColor && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" {
-		if info, err := terminal.Stat(); err == nil {
-			color = info.Mode()&os.ModeCharDevice != 0
-		}
-	}
-	return menu.Run(stdin, stdout, color, func() {
-		status, err := Status(*cfg, *out, nil)
-		if err != nil {
-			fmt.Fprintln(stdout, err)
-			return
-		}
-		fmt.Fprintf(stdout, "  Role      %s\n  Release   %s\n  Rollback  %t\n", status.Role, filepath.Base(status.Current), status.HasPrev)
-		services := make([]string, 0, len(status.Services))
-		for service := range status.Services {
-			services = append(services, service)
-		}
-		sort.Strings(services)
-		for _, service := range services {
-			fmt.Fprintf(stdout, "  %-16s %s\n", service, status.Services[service])
-		}
-	}, func(choice string) error {
-		switch choice {
-		case "88":
-			return RunUpdate(nil, stdout, stderr)
-		case "00":
-			return RunUpdate([]string{"--automatic"}, stdout, stderr)
-		case "advanced-1":
-			status, err := Preflight(nil)
-			if err != nil {
-				return err
-			}
-			return writeJSON(stdout, status)
-		case "advanced-2":
-			return Apply(*cfg, *out, nil)
-		case "advanced-3":
-			return Rollback(*cfg, *out, nil)
-		default:
-			return errors.New("Invalid selection")
-		}
-	})
-}
 
 func RunUpdate(args []string, stdout, stderr io.Writer) error {
 	fs := newFS("update", stderr)

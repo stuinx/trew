@@ -3,12 +3,13 @@ set -eu
 
 usage() {
     cat <<'HELP'
-Usage: install.sh [--mirror HTTPS_URL | --offline-dir DIR] [--check] [--update] [--setup]
+Usage: install.sh [--mirror HTTPS_URL | --offline-dir DIR] [--check] [--update] [-s | -c]
 Install verified trew, Xray (pinned 26.12.22) and mosdns (pinned v5.3.4) for Debian 12/13 or Alpine OpenRC.
 The release directory contains SHA256SUMS, trew-linux-ARCH, Xray-linux-TARGET.zip
 and mosdns-linux-ARCH.zip for amd64 or arm64. A mirror serves this same layout.
 --check verifies and stages the binaries without installing packages or files.
---setup launches the interactive trew Server setup wizard after installation.
+-s, --setup  Install and open the Server setup wizard.
+-c           Install and open the Client setup wizard.
 HELP
 }
 
@@ -23,14 +24,15 @@ base=$default_base
 offline=
 check=0
 update=0
-setup=0
+setup=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --mirror) [ "$#" -gt 1 ] || die "Missing HTTPS mirror URL"; base=${2%/}; shift ;;
         --offline-dir) [ "$#" -gt 1 ] || die "Missing offline directory"; offline=$2; shift ;;
         --check) check=1 ;;
         --update) update=1 ;;
-        --setup) setup=1 ;;
+        -s|--setup) [ "$setup" != client ] || die "Choose either -s or -c"; setup=server ;;
+        -c) [ "$setup" != server ] || die "Choose either -s or -c"; setup=client ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown argument: $1" ;;
     esac
@@ -61,16 +63,16 @@ if [ "$check" = 0 ]; then
         [ "$(id -u)" = 0 ] || die "Run as root to install"
     fi
     if [ "$update" = 0 ] && [ "$skip_pkg" = 0 ]; then
+        set -- ca-certificates curl unzip nftables iproute2 wireguard-tools
         case "$ID" in
             debian)
                 apt-get update
-                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                    ca-certificates curl unzip nginx libnginx-mod-stream unbound \
-                    nftables iproute2 wireguard-tools
+                if [ "$setup" != client ]; then set -- "$@" nginx libnginx-mod-stream unbound; fi
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
                 ;;
             alpine)
-                apk add --no-cache ca-certificates curl unzip nginx nginx-mod-stream \
-                    unbound nftables iproute2 wireguard-tools
+                if [ "$setup" != client ]; then set -- "$@" nginx nginx-mod-stream unbound; fi
+                apk add --no-cache "$@"
                 ;;
         esac
     fi
@@ -159,14 +161,19 @@ fi
 # so EXIT cleanup still runs on any exit path.
 cleanup
 stage=
-printf '%s\n' "trew, Xray and mosdns installed. Use trew setup (first install) or trew apply to activate your configuration."
+printf '%s\n' "trew, Xray and mosdns installed."
+if [ -z "$setup" ] && [ "$update" = 0 ]; then
+    printf '%s\n' "Server setup: trew setup | Client setup: trew setup --role client"
+fi
 
-if [ "$setup" = 1 ] && [ "$update" = 0 ]; then
+if [ -n "$setup" ] && [ "$update" = 0 ]; then
+    set -- setup
+    if [ "$setup" = client ]; then set -- "$@" --role client; fi
     if [ -t 0 ] && [ -t 1 ]; then
-        "$bin_dir/trew" setup
+        "$bin_dir/trew" "$@"
     elif ( : </dev/tty >/dev/tty ) 2>/dev/null; then
-        "$bin_dir/trew" setup </dev/tty >/dev/tty
+        "$bin_dir/trew" "$@" </dev/tty >/dev/tty
     else
-        printf '%s\n' "trew installed, but no interactive terminal is available. Run 'trew setup' in an interactive terminal."
+        printf '%s\n' "trew installed, but no interactive terminal is available. Run 'trew $*' in an interactive terminal."
     fi
 fi

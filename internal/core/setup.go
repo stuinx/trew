@@ -81,12 +81,20 @@ func (d SetupDeps) withDefaults() SetupDeps {
 // interactive management menu without overwriting if the target config already exists.
 func RunSetup(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := newFS("setup", stderr)
+	role := fs.String("role", config.RoleServer, "setup role: server or client")
 	cfgPath := fs.String("config", DefaultConfigPath, "path to config.json")
 	outDir := fs.String("out", sys.DefaultOutDir, "runtime output directory")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return runSetupWithDeps(*cfgPath, *outDir, stdin, stdout, stderr, SetupDeps{})
+	switch *role {
+	case config.RoleServer:
+		return runSetupWithDeps(*cfgPath, *outDir, stdin, stdout, stderr, SetupDeps{})
+	case config.RoleClient:
+		return runClientSetup(*cfgPath, *outDir, stdin, stdout, stderr)
+	default:
+		return fmt.Errorf("无效的安装角色 %q（可选 server 或 client）", *role)
+	}
 }
 
 func runSetupWithDeps(cfgPath, outDir string, stdin io.Reader, stdout, stderr io.Writer, deps SetupDeps) error {
@@ -101,6 +109,13 @@ func runSetupWithDeps(cfgPath, outDir string, stdin io.Reader, stdout, stderr io
 	if _, err := os.Lstat(cfgPath); err == nil {
 		if _, statErr := os.Stat(cfgPath); statErr != nil {
 			return fmt.Errorf("目标配置路径 %s 已存在但不可读取（可能为悬空符号链接），拒绝覆盖: %w", cfgPath, statErr)
+		}
+		existing, err := config.Load(cfgPath)
+		if err != nil {
+			return err
+		}
+		if existing.Role != config.RoleServer {
+			return fmt.Errorf("已有 %s 配置，请用 --config 指定独立的 Server 配置路径", existing.Role)
 		}
 		fmt.Fprintf(stdout, "检测到已有配置文件 %s，保留现有配置并进入管理菜单。\n", cfgPath)
 		return deps.RunMenu([]string{"--config", cfgPath, "--out", outDir}, stdin, stdout, stderr)

@@ -1,4 +1,4 @@
-// Package menu renders the classic numbered terminal menu.
+// Package menu renders the numbered terminal menu.
 package menu
 
 import (
@@ -8,45 +8,45 @@ import (
 	"strings"
 )
 
-func Run(in io.Reader, out io.Writer, color bool, status func(), action func(string) error) error {
-	input := bufio.NewScanner(in)
-	heading := "trew"
-	if color {
-		heading = "\x1b[1;36mtrew\x1b[0m"
-	}
+func Run(input *bufio.Reader, out io.Writer, heading, options string, status func(), action func(string) error) error {
 	advanced := false
 	for {
 		fmt.Fprintln(out, "\n"+heading)
-		status()
 		if advanced {
-			fmt.Fprintln(out, "Advanced Operations\n  1. Preflight\n  2. Apply Configuration\n  3. Roll Back\n  0. Back")
+			fmt.Fprintln(out, "高级操作\n  1. 环境检查\n  2. 应用配置\n  3. 回滚配置\n  0. 返回")
 		} else {
-			fmt.Fprintln(out, "  1. Status\n  88. Update\n  00. Enable Automatic Updates\n  99. Advanced Operations\n  0. Exit")
+			status()
+			fmt.Fprintln(out, options)
+			fmt.Fprintln(out, "  88. 检查并安装更新\n  00. 启用自动更新\n  99. 高级操作\n   0. 退出")
 		}
-		fmt.Fprint(out, "Select: ")
-		if !input.Scan() {
-			return input.Err()
+		fmt.Fprint(out, "请选择：")
+		line, err := input.ReadString('\n')
+		if err != nil && (err != io.EOF || len(line) == 0) {
+			if err == io.EOF {
+				return nil
+			}
+			return err
 		}
-		choice := strings.TrimSpace(input.Text())
-		if choice == "0" {
+		choice := strings.TrimSpace(line)
+		switch {
+		case choice == "0":
 			if !advanced {
 				return nil
 			}
 			advanced = false
 			continue
-		}
-		if !advanced && choice == "99" {
+		case !advanced && choice == "99":
 			advanced = true
 			continue
-		}
-		if !advanced && choice == "1" {
+		case !advanced && (choice == "1" || choice == ""):
 			continue
-		}
-		if advanced {
+		case advanced:
 			choice = "advanced-" + choice
 		}
 		if err := action(choice); err != nil {
-			fmt.Fprintln(out, err)
+			fmt.Fprintf(out, "操作失败：%v\n", err)
+		} else {
+			advanced = false
 		}
 	}
 }

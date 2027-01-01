@@ -87,7 +87,7 @@ func TestBareTrewBehaviorTTYAndNonTTY(t *testing.T) {
 		}
 	})
 
-	t.Run("tty_with_unapplied_config_does_not_open_menu", func(t *testing.T) {
+	t.Run("tty_with_unapplied_config_opens_menu", func(t *testing.T) {
 		tmp := t.TempDir()
 		cfgPath := filepath.Join(tmp, "config.json")
 		outDir := filepath.Join(tmp, "runtime")
@@ -114,8 +114,8 @@ func TestBareTrewBehaviorTTYAndNonTTY(t *testing.T) {
 			t.Fatalf("bare trew TTY with unapplied config failed: %v", err)
 		}
 		out := stdout.String()
-		if !strings.Contains(out, "尚未完成应用") || !strings.Contains(out, "Usage: trew <command>") {
-			t.Fatalf("expected unapplied warning + CLI usage instead of opening menu, got:\n%s", out)
+		if !strings.Contains(out, "尚未完成应用") || !strings.Contains(out, "trew Server | 服务端") {
+			t.Fatalf("expected Server menu with unapplied status, got:\n%s", out)
 		}
 	})
 

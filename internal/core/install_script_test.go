@@ -283,44 +283,60 @@ func TestInstallScriptVerificationAndSetupBehavior(t *testing.T) {
 		}
 	})
 
-	t.Run("offline_dir_and_setup_on_tty_invokes_only_explicit_setup_wizard_after_cleanup", func(t *testing.T) {
-		if _, err := exec.LookPath("script"); err != nil {
-			t.Skip("script(1) not available for PTY test")
-		}
-		offlineDir := buildFakeOfflineRelease(t, fakeReleaseOpts{
-			includeInstallSH: true,
-			installSHPath:    scriptPath,
-		})
-		_, _, tmpStageRoot, env := setupInstallTestEnv(t)
-		callLog := filepath.Join(t.TempDir(), "trew-pty-calls.log")
-		env = append(env,
-			"TREW_TEST_CALL_LOG="+callLog,
-			"TREW_TEST_TMPDIR="+tmpStageRoot,
-		)
+	for _, tc := range []struct {
+		flag string
+		want string
+	}{
+		{"--setup", "setup"},
+		{"-s", "setup"},
+		{"-c", "setup --role client"},
+	} {
+		t.Run("offline_setup_on_tty_"+tc.flag, func(t *testing.T) {
+			if _, err := exec.LookPath("script"); err != nil {
+				t.Skip("script(1) not available for PTY test")
+			}
+			offlineDir := buildFakeOfflineRelease(t, fakeReleaseOpts{
+				includeInstallSH: true,
+				installSHPath:    scriptPath,
+			})
+			_, _, tmpStageRoot, env := setupInstallTestEnv(t)
+			callLog := filepath.Join(t.TempDir(), "trew-pty-calls.log")
+			env = append(env,
+				"TREW_TEST_CALL_LOG="+callLog,
+				"TREW_TEST_TMPDIR="+tmpStageRoot,
+			)
 
-		var cmd *exec.Cmd
-		if runtime.GOOS == "darwin" {
-			cmd = exec.Command("script", "-q", "/dev/null", "sh", scriptPath, "--offline-dir", offlineDir, "--setup")
-		} else {
-			cmd = exec.Command("script", "-qec", fmt.Sprintf("sh %q --offline-dir %q --setup", scriptPath, offlineDir), "/dev/null")
-		}
-		cmd.Env = env
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = &out
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("PTY --offline-dir --setup failed: %v\noutput:\n%s", err, out.String())
-		}
-		if !strings.Contains(out.String(), "STAGE_LEFTOVER=0") {
-			t.Fatalf("expected staging dir cleaned BEFORE launching trew setup, output:\n%s", out.String())
-		}
-		callsBytes, err := os.ReadFile(callLog)
-		if err != nil {
-			t.Fatalf("read PTY call log: %v", err)
-		}
-		lines := strings.Split(strings.TrimSpace(string(callsBytes)), "\n")
-		if len(lines) != 2 || lines[0] != "version" || lines[1] != "setup" {
-			t.Fatalf("expected exact trew invocations [version, setup], got %v", lines)
+			var cmd *exec.Cmd
+			if runtime.GOOS == "darwin" {
+				cmd = exec.Command("script", "-q", "/dev/null", "sh", scriptPath, "--offline-dir", offlineDir, tc.flag)
+			} else {
+				cmd = exec.Command("script", "-qec", fmt.Sprintf("sh %q --offline-dir %q %s", scriptPath, offlineDir, tc.flag), "/dev/null")
+			}
+			cmd.Env = env
+			var out bytes.Buffer
+			cmd.Stdout = &out
+			cmd.Stderr = &out
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("PTY --offline-dir --setup failed: %v\noutput:\n%s", err, out.String())
+			}
+			if !strings.Contains(out.String(), "STAGE_LEFTOVER=0") {
+				t.Fatalf("expected staging dir cleaned BEFORE launching trew setup, output:\n%s", out.String())
+			}
+			callsBytes, err := os.ReadFile(callLog)
+			if err != nil {
+				t.Fatalf("read PTY call log: %v", err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(callsBytes)), "\n")
+			if len(lines) != 2 || lines[0] != "version" || lines[1] != tc.want {
+				t.Fatalf("expected trew invocations [version, %s], got %v", tc.want, lines)
+			}
+		})
+	}
+	t.Run("reject_conflicting_roles", func(t *testing.T) {
+		cmd := exec.Command("sh", scriptPath, "-s", "-c")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "Choose either -s or -c") {
+			t.Fatalf("expected rejection for conflicting roles, got %v: %s", err, out)
 		}
 	})
 }

@@ -60,29 +60,33 @@ func AddClientNodes(cfgPath, raw string, batch bool) (*protocol.BatchResult, err
 		return &res, errors.New("no valid node URIs provided")
 	}
 
+	appendClientNodes(cfg.Client, res.Nodes)
+	if err := config.Save(cfgPath, cfg); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func appendClientNodes(client *config.ClientConfig, nodes []protocol.Node) {
 	used := map[string]bool{}
-	for _, existing := range cfg.Client.Nodes {
+	for _, existing := range client.Nodes {
 		if existing.ID != "" {
 			used[existing.ID] = true
 		}
 	}
-	for i := range res.Nodes {
-		base := res.Nodes[i].ID
+	for i := range nodes {
+		base := nodes[i].ID
 		if base == "" {
-			base = fmt.Sprintf("node-%d", len(cfg.Client.Nodes)+1)
+			base = fmt.Sprintf("node-%d", len(client.Nodes)+1)
 		}
 		id := base
 		for suffix := 2; used[id]; suffix++ {
 			id = fmt.Sprintf("%s-%d", base, suffix)
 		}
-		res.Nodes[i].ID = id
+		nodes[i].ID = id
 		used[id] = true
-		cfg.Client.Nodes = append(cfg.Client.Nodes, res.Nodes[i])
+		client.Nodes = append(client.Nodes, nodes[i])
 	}
-	if err := config.Save(cfgPath, cfg); err != nil {
-		return nil, err
-	}
-	return &res, nil
 }
 
 // DeleteClientNode removes a Client node by ID and cleans references from MainPool.
