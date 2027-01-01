@@ -275,15 +275,6 @@ func activeServicesForClient(rendered map[string]bool) []string {
 	return svcs
 }
 
-func stopService(ctx context.Context, initSys, svc string, runner Runner) {
-	switch initSys {
-	case InitSystemd:
-		_, _ = runner.Run(ctx, "systemctl", "stop", svc)
-	case InitOpenRC:
-		_, _ = runner.Run(ctx, "rc-service", svc, "stop")
-	}
-}
-
 func saveTakeoverUndo(outDir string, undo *TakeoverUndo) error {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err

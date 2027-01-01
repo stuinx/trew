@@ -89,7 +89,7 @@ Commands:
   status     Show config, active release, services, and TLS certificate status
   apply      Render, validate offline, and atomically activate Server or Client configuration
   rollback   Restore last applied config.json.prev and re-activate
-  server     Manage Server nodes (node list|add|enable|disable|del|export) and certs (cert inspect|import|self-signed)
+  server     Manage Server nodes (node list|add|enable|disable|del|export), certs (cert inspect|import|self-signed|renew), units (units render), and apparmor (apparmor render|check)
   client     Manage Client nodes (node list|add|del|export), rules (rules sync), and takeover (takeover confirm|recover)
   node       Parse or rewrite share links (parse [--batch] [URI] | relay-link --via HOST:PORT [URI])
   version    Print version and platform

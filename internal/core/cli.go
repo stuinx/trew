@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stuinx/trew/internal/cert"
 	"github.com/stuinx/trew/internal/config"
 	"github.com/stuinx/trew/internal/protocol"
 	"github.com/stuinx/trew/internal/sys"
@@ -74,19 +76,88 @@ func RunInit(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-// RunServer dispatches `trew server node|cert ...`.
+// RunServer dispatches `trew server node|cert|units ...`.
 func RunServer(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: trew server node|cert <action> [flags]")
+		return errors.New("usage: trew server node|cert|units <action> [flags]")
 	}
 	switch args[0] {
 	case "node":
 		return runServerNode(args[1:], stdout, stderr)
 	case "cert":
 		return runServerCert(args[1:], stdout, stderr)
+	case "units":
+		return runServerUnits(args[1:], stdout, stderr)
+	case "apparmor":
+		return runServerAppArmor(args[1:], stdout, stderr)
 	default:
-		return fmt.Errorf("unknown server subcommand %q (expected node|cert)", args[0])
+		return fmt.Errorf("unknown server subcommand %q (expected node|cert|units|apparmor)", args[0])
 	}
+}
+
+
+func runServerAppArmor(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: trew server apparmor render|check [--out DIR]")
+	}
+	fs := newFS("server apparmor "+args[0], stderr)
+	outDir := fs.String("out", sys.DefaultOutDir, "runtime output directory")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	switch args[0] {
+	case "render":
+		snippet, err := sys.RenderUnboundAppArmorLocalSafe(*outDir)
+		if err != nil {
+			return err
+		}
+		_, err = io.WriteString(stdout, snippet)
+		return err
+	case "check":
+		res := sys.CheckUnboundAppArmor(*outDir, nil)
+		if err := writeJSON(stdout, res); err != nil {
+			return err
+		}
+		if !res.OK {
+			return fmt.Errorf("AppArmor local override %s is missing %d rule(s) for %s", res.LocalPath, len(res.MissingRules), res.OutDir)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown server apparmor action %q (expected render|check)", args[0])
+	}
+}
+
+func runServerUnits(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 || args[0] != "render" {
+		return errors.New("usage: trew server units render --init systemd|openrc --service <name> [--out DIR]")
+	}
+	fs := newFS("server units render", stderr)
+	initSys := fs.String("init", sys.InitSystemd, "init system: systemd|openrc")
+	service := fs.String("service", "", "service name (e.g. trew-nginx)")
+	outDir := fs.String("out", sys.DefaultOutDir, "runtime output directory")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*service) == "" {
+		return errors.New("--service is required")
+	}
+	var (
+		content string
+		err     error
+	)
+	switch strings.TrimSpace(*initSys) {
+	case sys.InitSystemd:
+		content, err = sys.RenderSystemdUnit(*service, *outDir)
+	case sys.InitOpenRC:
+		content, err = sys.RenderOpenRCScript(*service, *outDir)
+	default:
+		return fmt.Errorf("unsupported init system %q (expected systemd|openrc)", *initSys)
+	}
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(stdout, content)
+	return err
 }
 
 func runServerNode(args []string, stdout, stderr io.Writer) error {
@@ -165,7 +236,7 @@ func runServerNode(args []string, stdout, stderr io.Writer) error {
 
 func runServerCert(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: trew server cert inspect|import|self-signed [flags]")
+		return errors.New("usage: trew server cert inspect|import|self-signed|renew [flags]")
 	}
 	fs := newFS("server cert "+args[0], stderr)
 	cfgPath := fs.String("config", DefaultConfigPath, "path to config.json")
@@ -208,6 +279,35 @@ func runServerCert(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		return writeJSON(stdout, st)
+	case "renew":
+		ifDue := fs.Bool("if-due", false, "only renew when missing, invalid, self-signed, or within --days of expiry")
+		_ = fs.Bool("yes", false, "non-interactive confirmation (for systemd/OpenRC renew units)")
+		force := fs.Bool("force", false, "force ACME renewal even if certificate is not due")
+		days := fs.Int("days", cert.DefaultRenewBeforeDays, "renew threshold in days before expiry")
+		webroot := fs.String("webroot", "", "override HTTP-01 webroot directory")
+		http01Listen := fs.String("http01-listen", ":80", "temporary HTTP-01 bootstrap listen address (ignored if port already in use; empty to disable)")
+		directory := fs.String("directory", "", "override ACME directory URL")
+		cfBase := fs.String("cf-api-base", "", "override Cloudflare API base URL")
+		noReload := fs.Bool("no-reload", false, "skip reloading trew-nginx after installing renewed cert")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		res, err := RenewServerCert(context.Background(), RenewCertOptions{
+			ConfigPath:      *cfgPath,
+			OutDir:          *outDir,
+			IfDue:           *ifDue,
+			Force:           *force,
+			RenewBeforeDays: *days,
+			WebrootDir:       *webroot,
+			HTTP01ListenAddr: *http01Listen,
+			DirectoryURL:    *directory,
+			CFAPIBaseURL:    *cfBase,
+			NoReload:        *noReload,
+		})
+		if err != nil {
+			return err
+		}
+		return writeJSON(stdout, res)
 	default:
 		return fmt.Errorf("unknown server cert action %q", args[0])
 	}

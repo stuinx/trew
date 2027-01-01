@@ -16,17 +16,71 @@ import (
 	"github.com/stuinx/trew/internal/render"
 )
 
-var conflictingDistroServices = []string{
-	"nginx",
-	"unbound",
-	"unbound-resolvconf",
-}
+const (
+	AppliedConfigFilename  = "applied-config.json"
+	defaultApplyTimeout    = 30 * time.Second
+	defaultRecoveryTimeout = 30 * time.Second
+)
+
+var (
+	conflictingDistroServices = []string{
+		"nginx",
+		"unbound",
+		"unbound-resolvconf",
+	}
+
+	// Hooks for deterministic fault-injection in unit tests.
+	switchSymlinkFn    = switchSymlinkAtomic
+	removeLinkFn       = os.Remove
+	saveConfigFn       = config.Save
+	savePrevSnapshotFn = config.SaveAppliedSnapshot
+)
 
 // ApplyServer renders Server artifacts to a fresh staging directory, validates offline,
 // disables conflicting distro services (never touching /etc/resolv.conf), atomically switches
 // <outDir>/current, starts/reloads managed services with automatic rollback on failure,
-// and records the applied snapshot at cfgPath+".prev" only after everything succeeds.
+// and promotes the previously active config to cfgPath+".prev" only after everything succeeds.
 func ApplyServer(cfg *config.Config, cfgPath, outDir string, runner Runner) error {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultApplyTimeout)
+	defer cancel()
+	return ApplyServerWithContext(ctx, cfg, cfgPath, outDir, runner)
+}
+
+// ApplyServerWithContext is like ApplyServer but honors a caller-provided context for forward
+// validation and activation while always using a fresh context for rollback recovery.
+func ApplyServerWithContext(ctx context.Context, cfg *config.Config, cfgPath, outDir string, runner Runner) error {
+	return applyServer(ctx, cfg, cfgPath, outDir, runner, false)
+}
+
+// Rollback restores cfgPath+".prev" and re-applies it atomically.
+// If rollback fails at any stage, desired (cfgPath), current symlink, applied-config.json,
+// and cfgPath+".prev" remain consistent with the pre-rollback state.
+func Rollback(cfgPath, outDir string, runner Runner) error {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultApplyTimeout)
+	defer cancel()
+	return RollbackWithContext(ctx, cfgPath, outDir, runner)
+}
+
+// RollbackWithContext is like Rollback with a caller-provided context.
+func RollbackWithContext(ctx context.Context, cfgPath, outDir string, runner Runner) error {
+	if strings.TrimSpace(cfgPath) == "" {
+		return errors.New("config path is required for rollback")
+	}
+	prevPath := cfgPath + ".prev"
+	prevCfg, err := config.Load(prevPath)
+	if err != nil {
+		return fmt.Errorf("load previous snapshot %s: %w", prevPath, err)
+	}
+	if prevCfg.Role == config.RoleClient {
+		if err := ApplyClient(prevCfg, cfgPath, outDir, "", runner); err != nil {
+			return err
+		}
+		return saveConfigFn(cfgPath, prevCfg)
+	}
+	return applyServer(ctx, prevCfg, cfgPath, outDir, runner, true)
+}
+
+func applyServer(ctx context.Context, cfg *config.Config, cfgPath, outDir string, runner Runner, syncDesired bool) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -35,6 +89,11 @@ func ApplyServer(cfg *config.Config, cfgPath, outDir string, runner Runner) erro
 	}
 	if runner == nil {
 		runner = ExecRunner{}
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), defaultApplyTimeout)
+		defer cancel()
 	}
 	outDir = normalizeOutDir(outDir)
 
@@ -75,10 +134,7 @@ func ApplyServer(cfg *config.Config, cfgPath, outDir string, runner Runner) erro
 		rendered[f.Path] = true
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// 2. Offline validation before touching current symlink or live services.
+	// 2. Offline validation before touching current symlink, live services, or snapshots.
 	if rendered[render.NginxServerPath] {
 		if out, err := runner.Run(ctx, "nginx", "-t", "-g", "worker_rlimit_nofile 65535;", "-c", filepath.Join(stageDir, render.NginxServerPath)); err != nil {
 			_ = os.RemoveAll(stageDir)
@@ -104,8 +160,16 @@ func ApplyServer(cfg *config.Config, cfgPath, outDir string, runner Runner) erro
 		}
 	}
 
+	// Capture previous release target and previous active config before mutating state.
+	currentLink := filepath.Join(outDir, "current")
+	prevTarget, _ := os.Readlink(currentLink)
+	activePath := filepath.Join(outDir, AppliedConfigFilename)
+	prevActiveCfg, _ := config.Load(activePath)
+	prevServices := prevServicesInRelease(prevTarget, prevActiveCfg)
+
 	services := activeServicesForServer(cfg.Server, rendered)
 	if err := installServices(ctx, rep.InitSystem, outDir, stageDir, services, nil, runner); err != nil {
+		_ = os.RemoveAll(stageDir)
 		return err
 	}
 
@@ -113,92 +177,298 @@ func ApplyServer(cfg *config.Config, cfgPath, outDir string, runner Runner) erro
 	disableConflictingDistroServices(ctx, rep.InitSystem, runner)
 
 	// 4. Atomically switch <outDir>/current symlink, preserving previous target for rollback.
-	currentLink := filepath.Join(outDir, "current")
-	prevTarget, _ := os.Readlink(currentLink)
-	if err := switchSymlinkAtomic(currentLink, stageDir); err != nil {
+	if err := switchSymlinkFn(currentLink, stageDir); err != nil {
+		_ = os.RemoveAll(stageDir)
 		return fmt.Errorf("switch current symlink: %w", err)
 	}
 
-	// 5. Start/reload managed services; rollback current symlink and reload previous services on any failure.
+	// 5. Sync Unbound runtime config and start/reload managed services; rollback on any failure.
 	if rendered[render.UnboundServerPath] {
 		if err := syncUnbound(ctx, stageDir, runner); err != nil {
-			if prevTarget != "" {
-				return errors.Join(err, switchSymlinkAtomic(currentLink, prevTarget))
-			}
-			return errors.Join(err, os.Remove(currentLink))
+			recErr := recoverRelease(rep.InitSystem, currentLink, prevTarget, stageDir, nil, "", prevServices, runner)
+			return joinRecoveryError("sync unbound config failed", err, recErr)
 		}
 	}
+
+	newServicesSet := make(map[string]bool, len(services))
+	for _, s := range services {
+		newServicesSet[s] = true
+	}
+
 	var started []string
 	for _, svc := range services {
 		if err := restartService(ctx, rep.InitSystem, svc, runner); err != nil {
-			recovery, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if prevTarget != "" {
-				if restore := switchSymlinkAtomic(currentLink, prevTarget); restore != nil {
-					return errors.Join(err, restore)
-				}
-				if rendered[render.UnboundServerPath] {
-					if _, exists := os.Stat(filepath.Join(prevTarget, render.UnboundServerPath)); exists == nil {
-						if restore := syncUnbound(recovery, prevTarget, runner); restore != nil {
-							return errors.Join(err, restore)
-						}
-					}
-				}
-				for _, prevSvc := range started {
-					err = errors.Join(err, restartService(recovery, rep.InitSystem, prevSvc, runner))
-				}
-				err = errors.Join(err, restartService(recovery, rep.InitSystem, svc, runner))
-			} else {
-				for _, startedSvc := range append(started, svc) {
-					stopService(recovery, rep.InitSystem, startedSvc, runner)
-				}
-				err = errors.Join(err, os.Remove(currentLink))
-			}
-			return fmt.Errorf("start/reload %s failed (rolled back): %w", svc, err)
+			recErr := recoverRelease(rep.InitSystem, currentLink, prevTarget, stageDir, started, svc, prevServices, runner)
+			return joinRecoveryError(fmt.Sprintf("start/reload %s failed", svc), err, recErr)
 		}
 		started = append(started, svc)
 	}
 
-	// 6. Record previously active config to cfgPath+".prev", then persist current active config.
-	if err := recordAppliedConfig(cfgPath, outDir, cfg); err != nil {
-		return fmt.Errorf("save applied snapshot: %w", err)
+	// Stop services that existed in prevTarget but are no longer enabled in cfg.
+	if prevTarget != "" {
+		for _, prevSvc := range AllServerServices {
+			if prevServices[prevSvc] && !newServicesSet[prevSvc] {
+				if err := stopService(ctx, rep.InitSystem, prevSvc, runner); err != nil {
+					recErr := recoverRelease(rep.InitSystem, currentLink, prevTarget, stageDir, started, "", prevServices, runner)
+					return joinRecoveryError(fmt.Sprintf("stop removed service %s failed", prevSvc), err, recErr)
+				}
+			}
+		}
+	}
+
+	// 6. Persist snapshots atomically; on persistence failure, restore files and roll back runtime.
+	if err := commitSnapshots(cfgPath, activePath, cfg, syncDesired); err != nil {
+		recErr := recoverRelease(rep.InitSystem, currentLink, prevTarget, stageDir, started, "", prevServices, runner)
+		return joinRecoveryError("persist applied snapshot failed", err, recErr)
 	}
 	return nil
 }
 
 func recordAppliedConfig(cfgPath, outDir string, cfg *config.Config) error {
-	activePath := filepath.Join(outDir, "applied-config.json")
-	if strings.TrimSpace(cfgPath) != "" {
-		if info, err := os.Stat(activePath); err == nil && info.Size() > 0 {
-			prevActive, err := config.Load(activePath)
-			if err != nil {
-				return fmt.Errorf("load active config %s: %w", activePath, err)
+	return commitSnapshots(cfgPath, filepath.Join(outDir, AppliedConfigFilename), cfg, false)
+}
+
+func joinRecoveryError(op string, cause, recErr error) error {
+	if recErr != nil {
+		return errors.Join(
+			fmt.Errorf("%s (rollback incomplete): %w", op, cause),
+			fmt.Errorf("rollback recovery errors: %w", recErr),
+		)
+	}
+	return fmt.Errorf("%s (rolled back): %w", op, cause)
+}
+
+func recoverRelease(initSys, currentLink, prevTarget, stageDir string, started []string, failedSvc string, prevServices map[string]bool, runner Runner) error {
+	// Always use a fresh recovery context so expired/canceled forward contexts never abort rollback.
+	recCtx, recCancel := context.WithTimeout(context.Background(), defaultRecoveryTimeout)
+	defer recCancel()
+
+	var errs []error
+
+	if prevTarget == "" {
+		// First-ever apply failed: remove current symlink and stop all started services in reverse order.
+		symlinkCleaned := true
+		if err := removeLinkFn(currentLink); err != nil && !errors.Is(err, os.ErrNotExist) {
+			symlinkCleaned = false
+			errs = append(errs, fmt.Errorf("remove current symlink %s: %w", currentLink, err))
+		}
+		for i := len(started) - 1; i >= 0; i-- {
+			if err := stopService(recCtx, initSys, started[i], runner); err != nil {
+				errs = append(errs, err)
 			}
-			if err := config.SaveAppliedSnapshot(cfgPath, prevActive); err != nil {
-				return err
+		}
+		if failedSvc != "" {
+			if err := stopService(recCtx, initSys, failedSvc, runner); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		// Only remove stageDir when currentLink no longer points to it.
+		if symlinkCleaned {
+			if err := os.RemoveAll(stageDir); err != nil {
+				errs = append(errs, fmt.Errorf("remove staging dir %s: %w", stageDir, err))
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	// Switch current symlink back to previous release first so restarts read old configs.
+	symlinkRestored := true
+	if err := switchSymlinkFn(currentLink, prevTarget); err != nil {
+		symlinkRestored = false
+		errs = append(errs, fmt.Errorf("restore current symlink to %s: %w", prevTarget, err))
+	}
+
+	// Collect all services touched during the failed apply (started + failedSvc).
+	touched := make([]string, 0, len(started)+1)
+	touched = append(touched, started...)
+	if failedSvc != "" {
+		touched = append(touched, failedSvc)
+	}
+
+	// Stop any newly added services that did not exist in prevTarget (in reverse order).
+	for i := len(touched) - 1; i >= 0; i-- {
+		svc := touched[i]
+		if !prevServices[svc] {
+			if err := stopService(recCtx, initSys, svc, runner); err != nil {
+				errs = append(errs, err)
 			}
 		}
 	}
-	return config.Save(activePath, cfg)
+
+	// Only restore Unbound runtime config, restart previous services, and clean up stageDir if
+	// current symlink was restored; if symlink restore failed, current still points to stageDir
+	// so deleting stageDir would leave a dangling symlink and break live configs.
+	if symlinkRestored {
+		if _, err := os.Stat(filepath.Join(prevTarget, render.UnboundServerPath)); err == nil {
+			if err := syncUnbound(recCtx, prevTarget, runner); err != nil {
+				errs = append(errs, fmt.Errorf("restore unbound runtime config during rollback: %w", err))
+			}
+		}
+		restarted := map[string]bool{}
+		for _, svc := range touched {
+			if prevServices[svc] && !restarted[svc] {
+				if err := restartService(recCtx, initSys, svc, runner); err != nil {
+					errs = append(errs, fmt.Errorf("restart %s during rollback: %w", svc, err))
+				}
+				restarted[svc] = true
+			}
+		}
+		// Also restart any prevServices that had been stopped because cfg disabled them.
+		for _, svc := range AllServerServices {
+			if prevServices[svc] && !restarted[svc] {
+				if err := restartService(recCtx, initSys, svc, runner); err != nil {
+					errs = append(errs, fmt.Errorf("restart %s during rollback: %w", svc, err))
+				}
+				restarted[svc] = true
+			}
+		}
+		if err := os.RemoveAll(stageDir); err != nil {
+			errs = append(errs, fmt.Errorf("remove staging dir %s: %w", stageDir, err))
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
-// Rollback restores cfgPath+".prev" and re-applies it.
-func Rollback(cfgPath, outDir string, runner Runner) error {
-	if strings.TrimSpace(cfgPath) == "" {
-		return errors.New("config path is required for rollback")
+type fileBackup struct {
+	path   string
+	exists bool
+	data   []byte
+	mode   os.FileMode
+}
+
+func captureBackup(path string) (fileBackup, error) {
+	if strings.TrimSpace(path) == "" {
+		return fileBackup{}, nil
 	}
-	prevPath := cfgPath + ".prev"
-	prevCfg, err := config.Load(prevPath)
+	info, err := os.Stat(path)
 	if err != nil {
-		return fmt.Errorf("load previous snapshot %s: %w", prevPath, err)
+		if errors.Is(err, os.ErrNotExist) {
+			return fileBackup{path: path, exists: false}, nil
+		}
+		return fileBackup{}, fmt.Errorf("stat %s: %w", path, err)
 	}
-	if err := config.Save(cfgPath, prevCfg); err != nil {
-		return fmt.Errorf("restore config %s: %w", cfgPath, err)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fileBackup{}, fmt.Errorf("read %s: %w", path, err)
 	}
-	if prevCfg.Role == config.RoleClient {
-		return ApplyClient(prevCfg, cfgPath, outDir, "", runner)
+	return fileBackup{path: path, exists: true, data: data, mode: info.Mode().Perm()}, nil
+}
+
+func (b fileBackup) restore() error {
+	if b.path == "" {
+		return nil
 	}
-	return ApplyServer(prevCfg, cfgPath, outDir, runner)
+	if !b.exists {
+		if err := os.Remove(b.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove %s: %w", b.path, err)
+		}
+		return nil
+	}
+	mode := b.mode
+	if mode == 0 {
+		mode = 0o600
+	}
+	if err := writeBytesAtomic(b.path, b.data, mode); err != nil {
+		return fmt.Errorf("restore %s: %w", b.path, err)
+	}
+	return nil
+}
+
+func commitSnapshots(cfgPath, activePath string, cfg *config.Config, syncDesired bool) error {
+	prevPath := ""
+	if strings.TrimSpace(cfgPath) != "" {
+		prevPath = cfgPath + ".prev"
+	}
+	prevBackup, err := captureBackup(prevPath)
+	if err != nil {
+		return fmt.Errorf("backup %s: %w", prevPath, err)
+	}
+	activeBackup, err := captureBackup(activePath)
+	if err != nil {
+		return fmt.Errorf("backup %s: %w", activePath, err)
+	}
+	var desiredBackup fileBackup
+	if syncDesired {
+		desiredBackup, err = captureBackup(cfgPath)
+		if err != nil {
+			return fmt.Errorf("backup %s: %w", cfgPath, err)
+		}
+	}
+
+	restoreAll := func() error {
+		var rErrs []error
+		if err := prevBackup.restore(); err != nil {
+			rErrs = append(rErrs, err)
+		}
+		if err := activeBackup.restore(); err != nil {
+			rErrs = append(rErrs, err)
+		}
+		if syncDesired {
+			if err := desiredBackup.restore(); err != nil {
+				rErrs = append(rErrs, err)
+			}
+		}
+		return errors.Join(rErrs...)
+	}
+
+	failWithRestore := func(primary error) error {
+		if rErr := restoreAll(); rErr != nil {
+			return errors.Join(primary, fmt.Errorf("restore snapshots: %w", rErr))
+		}
+		return primary
+	}
+
+	if prevPath != "" && activeBackup.exists && len(activeBackup.data) > 0 {
+		prevActive, err := config.Load(activePath)
+		if err != nil {
+			return failWithRestore(fmt.Errorf("load active config %s: %w", activePath, err))
+		}
+		if err := savePrevSnapshotFn(cfgPath, prevActive); err != nil {
+			return failWithRestore(fmt.Errorf("write %s: %w", prevPath, err))
+		}
+	}
+
+	if err := saveConfigFn(activePath, cfg); err != nil {
+		return failWithRestore(fmt.Errorf("write %s: %w", activePath, err))
+	}
+
+	if syncDesired && strings.TrimSpace(cfgPath) != "" {
+		if err := saveConfigFn(cfgPath, cfg); err != nil {
+			return failWithRestore(fmt.Errorf("restore desired config %s: %w", cfgPath, err))
+		}
+	}
+	return nil
+}
+
+func prevServicesInRelease(prevTarget string, prevActiveCfg *config.Config) map[string]bool {
+	res := map[string]bool{}
+	if prevTarget == "" {
+		return res
+	}
+	hasFile := func(rel string) bool {
+		_, err := os.Stat(filepath.Join(prevTarget, rel))
+		return err == nil
+	}
+	if hasFile(render.UnboundServerPath) {
+		res[ServiceUnbound] = true
+	}
+	if prevActiveCfg != nil && prevActiveCfg.Server != nil && prevActiveCfg.Server.EnableDoH {
+		res[ServiceDoH] = true
+	}
+	if hasFile(render.XrayServerPath) {
+		res[ServiceXray] = true
+	}
+	if hasFile(render.RproxySServerPath) {
+		res[ServiceRproxyS] = true
+	}
+	if hasFile(render.NginxServerPath) {
+		res[ServiceNginx] = true
+	}
+	if hasFile(render.NftServerPath) {
+		res[ServiceNft] = true
+	}
+	return res
 }
 
 // ServiceStatuses queries the status of all managed trew Server services.
@@ -280,6 +550,53 @@ func restartService(ctx context.Context, initSys, svc string, runner Runner) err
 	}
 }
 
+// ReloadService reloads a managed service via the detected init system
+// (systemd reload-or-restart or OpenRC reload).
+func ReloadService(ctx context.Context, svc string, runner Runner) error {
+	if runner == nil {
+		runner = ExecRunner{}
+	}
+	rep, err := PreflightWithRunner(runner)
+	if err != nil {
+		return err
+	}
+	switch rep.InitSystem {
+	case InitSystemd:
+		out, err := runner.Run(ctx, "systemctl", "reload-or-restart", svc)
+		if err != nil {
+			return fmt.Errorf("reload %s: %w (%s)", svc, err, strings.TrimSpace(out))
+		}
+		return nil
+	case InitOpenRC:
+		out, err := runner.Run(ctx, "rc-service", svc, "reload")
+		if err != nil {
+			return fmt.Errorf("reload %s: %w (%s)", svc, err, strings.TrimSpace(out))
+		}
+		return nil
+	default:
+		return fmt.Errorf("reload %s: unsupported init system %q", svc, rep.InitSystem)
+	}
+}
+
+func stopService(ctx context.Context, initSys, svc string, runner Runner) error {
+	switch initSys {
+	case InitSystemd:
+		out, err := runner.Run(ctx, "systemctl", "stop", svc)
+		if err != nil {
+			return fmt.Errorf("stop %s: %w (%s)", svc, err, strings.TrimSpace(out))
+		}
+		return nil
+	case InitOpenRC:
+		out, err := runner.Run(ctx, "rc-service", svc, "stop")
+		if err != nil {
+			return fmt.Errorf("stop %s: %w (%s)", svc, err, strings.TrimSpace(out))
+		}
+		return nil
+	default:
+		return fmt.Errorf("stop %s: unsupported init system %q", svc, initSys)
+	}
+}
+
 func queryServiceStatus(ctx context.Context, initSys, svc string, runner Runner) string {
 	switch initSys {
 	case InitSystemd:
@@ -314,6 +631,31 @@ func switchSymlinkAtomic(linkPath, target string) error {
 		return err
 	}
 	return nil
+}
+
+func writeBytesAtomic(path string, data []byte, mode os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".trew-restore-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func shortRandHex(n int) string {

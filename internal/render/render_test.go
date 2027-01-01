@@ -277,3 +277,122 @@ func TestRenderServerDecoyFileMode(t *testing.T) {
 	}
 	t.Fatalf("missing %s", DecoyIndexPath)
 }
+
+func TestRenderServerXHTTPStreamingHTTP11(t *testing.T) {
+	cfg := config.DefaultServerConfig(config.PresetFull)
+	cfg.Server.Domain = "vpn.trew-test.local"
+	cfg.Server.Inbounds[0].Path = "/xhttp-verify"
+	cfg.Server.Inbounds = append(cfg.Server.Inbounds,
+		config.Inbound{
+			ID:       "vmess-same",
+			Protocol: config.InboundVMessWS,
+			Enabled:  true,
+			UUID:     "22222222-2222-4222-8222-222222222222",
+			Path:     "/vmess-ws",
+		},
+		config.Inbound{
+			ID:            "reality-shared",
+			Protocol:      config.InboundVLESSReality,
+			Enabled:       true,
+			ShareMainPort: true,
+			ListenPort:    443,
+			UUID:          "33333333-3333-4333-8333-333333333333",
+			RealityTarget: "reality.trew-test.local:443",
+			PrivateKey:    "privkey",
+			PublicKey:     "pubkey",
+			ShortID:       "0123456789abcdef",
+		},
+	)
+
+	files, err := RenderServer(cfg)
+	if err != nil {
+		t.Fatalf("RenderServer: %v", err)
+	}
+	byPath := map[string]string{}
+	for _, f := range files {
+		byPath[f.Path] = string(f.Content)
+	}
+
+	nginx := byPath[NginxServerPath]
+	locIdx := strings.Index(nginx, "location /xhttp-verify {")
+	if locIdx < 0 {
+		t.Fatalf("missing XHTTP location block:\n%s", nginx)
+	}
+	end := strings.Index(nginx[locIdx:], "}")
+	xhttpBlock := nginx[locIdx : locIdx+end+1]
+	for _, want := range []string{
+		"proxy_pass http://127.0.0.1:10080;",
+		"proxy_http_version 1.1;",
+		"proxy_set_header Host $host;",
+		"client_max_body_size 0;",
+		"proxy_buffering off;",
+		"proxy_request_buffering off;",
+		"proxy_read_timeout 600s;",
+		"proxy_send_timeout 600s;",
+	} {
+		if !strings.Contains(xhttpBlock, want) {
+			t.Fatalf("XHTTP nginx block missing %q:\n%s", want, xhttpBlock)
+		}
+	}
+	if strings.Contains(xhttpBlock, "grpc_pass") {
+		t.Fatalf("XHTTP nginx block must use verified HTTP/1.1 streaming proxy_pass, not grpc_pass:\n%s", xhttpBlock)
+	}
+
+	// Production Xray freedom outbound must never embed a loopback allow rule.
+	xray := byPath[XrayServerPath]
+	if strings.Contains(xray, `"firewall"`) || strings.Contains(xray, "127.0.0.1/32") {
+		t.Fatalf("production Xray config must not contain freedom firewall allow rules:\n%s", xray)
+	}
+	for _, want := range []string{`"acceptProxyProtocol": true`, `"flow": "xtls-rprx-vision"`, `"xver": 0`} {
+		if !strings.Contains(xray, want) {
+			t.Fatalf("Xray config missing REALITY setting %s:\n%s", want, xray)
+		}
+	}
+}
+
+func TestRenderServerHTTP01Port80ChallengeAndNft(t *testing.T) {
+	cfg := config.DefaultServerConfig(config.PresetFull)
+	cfg.Server.Domain = "acme.trew-test.local"
+	cfg.Server.DecoyRoot = "/var/lib/trew/decoy"
+	cfg.Server.Cert.Mode = config.CertHTTP01
+
+	files, err := RenderServer(cfg)
+	if err != nil {
+		t.Fatalf("RenderServer http-01: %v", err)
+	}
+	byPath := map[string]string{}
+	for _, f := range files {
+		byPath[f.Path] = string(f.Content)
+	}
+
+	nginx := byPath[NginxServerPath]
+	for _, want := range []string{
+		"listen 80;",
+		"listen [::]:80;",
+		"server_name acme.trew-test.local;",
+		"location ^~ /.well-known/acme-challenge/ {",
+		"root /var/lib/trew/decoy;",
+		"return 301 https://$host$request_uri;",
+	} {
+		if !strings.Contains(nginx, want) {
+			t.Fatalf("http-01 nginx missing %q:\n%s", want, nginx)
+		}
+	}
+
+	nft := byPath[NftServerPath]
+	if !strings.Contains(nft, "80") {
+		t.Fatalf("http-01 nftables should allow tcp port 80:\n%s", nft)
+	}
+
+	// Non-http-01 modes should not open port 80 challenge listener.
+	cfg.Server.Cert.Mode = config.CertCFDNS01
+	files2, err := RenderServer(cfg)
+	if err != nil {
+		t.Fatalf("RenderServer cf-dns01: %v", err)
+	}
+	for _, f := range files2 {
+		if f.Path == NginxServerPath && strings.Contains(string(f.Content), "listen 80;") {
+			t.Fatalf("cf-dns01 nginx should not open port 80:\n%s", string(f.Content))
+		}
+	}
+}
