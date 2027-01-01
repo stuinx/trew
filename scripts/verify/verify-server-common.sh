@@ -136,9 +136,9 @@ PY
         "${WORK_ROOT}/helpers/reality.crt" "${WORK_ROOT}/helpers/reality.key" &
     PIDS+=("$!")
 
-    # 2. Local chunked upload & SHA-256 verification HTTP server.
+    # 2. Local chunked upload & SHA-256 + incremental-arrival verification HTTP server.
     cat > "${WORK_ROOT}/helpers/upload_srv.py" <<'PY'
-import hashlib, http.server, json, sys
+import hashlib, http.server, json, sys, time
 
 port = int(sys.argv[1])
 
@@ -159,6 +159,21 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         h = hashlib.sha256()
         total = 0
+        first_ts = None
+        last_ts = None
+        slots = set()
+        chunks_seen = 0
+
+        def record(data):
+            nonlocal total, first_ts, last_ts
+            now = time.monotonic()
+            if first_ts is None:
+                first_ts = now
+            last_ts = now
+            slots.add(int((now - first_ts) * 10))  # 100ms buckets
+            h.update(data)
+            total += len(data)
+
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
             while True:
@@ -169,13 +184,13 @@ class H(http.server.BaseHTTPRequestHandler):
                 if size == 0:
                     self.rfile.readline()
                     break
+                chunks_seen += 1
                 rem = size
                 while rem > 0:
                     chunk = self.rfile.read(min(rem, 65536))
                     if not chunk:
                         raise EOFError("unexpected EOF in chunk")
-                    h.update(chunk)
-                    total += len(chunk)
+                    record(chunk)
                     rem -= len(chunk)
                 self.rfile.readline()
         else:
@@ -185,10 +200,18 @@ class H(http.server.BaseHTTPRequestHandler):
                 chunk = self.rfile.read(min(rem, 65536))
                 if not chunk:
                     break
-                h.update(chunk)
-                total += len(chunk)
+                chunks_seen += 1
+                record(chunk)
                 rem -= len(chunk)
-        resp = json.dumps({"bytes": total, "sha256": h.hexdigest()}).encode()
+
+        elapsed_ms = 0 if first_ts is None else int((last_ts - first_ts) * 1000)
+        resp = json.dumps({
+            "bytes": total,
+            "sha256": h.hexdigest(),
+            "elapsed_ms": elapsed_ms,
+            "chunks_seen": chunks_seen,
+            "distinct_100ms_slots": len(slots),
+        }).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp)))
@@ -240,10 +263,11 @@ run_offline_validators_on_current() {
 
 verify_doh() {
     local domain="$1"
-    python3 - "$domain" <<'PY'
+    local cert_path="${OUT_DIR}/certs/cert.pem"
+    python3 - "$domain" "$cert_path" <<'PY'
 import http.client, ssl, struct, sys
 
-domain = sys.argv[1]
+domain, cert_path = sys.argv[1], sys.argv[2]
 # Build minimal RFC 1035 DNS query for localhost A record (txid=0x1234).
 txid = 0x1234
 header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
@@ -269,7 +293,7 @@ if r1.status != 200:
 check_resp(body1, "direct-doh")
 
 # 2. HTTPS DoH through Nginx on shared port 443 (/dq)
-ctx = ssl._create_unverified_context()
+ctx = ssl.create_default_context(cafile=cert_path)
 c2 = http.client.HTTPSConnection(domain, 443, context=ctx, timeout=10)
 c2.request("POST", "/dq", body=query, headers={"Content-Type": "application/dns-message", "Accept": "application/dns-message", "Host": domain})
 r2 = c2.getresponse()
@@ -284,9 +308,11 @@ PY
 
 verify_xray_dataplane() {
     local domain="$1"
-    # Runs real Xray clients (xhttp stream-up, shared REALITY, same-port VMess) without printing any secrets.
+    # Runs real Xray 26.12.22+ clients (flat VLESS/VMess settings, pinnedPeerCertSha256,
+    # REALITY password) with client `xray run -test`, redacted diagnostics, per-protocol PASS,
+    # and incremental chunk arrival verification for xhttp stream-up. Never prints secrets.
     python3 - "$CFG_PATH" "$XRAY_BIN" "$WORK_ROOT" "$domain" "$REALITY_HOST" "$UPLOAD_PORT" <<'PY'
-import hashlib, json, os, socket, struct, subprocess, sys, time
+import hashlib, json, os, socket, ssl, struct, subprocess, sys, time
 
 cfg_path, xray_bin, work_root, domain, reality_host, upload_port = (
     sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6])
@@ -294,55 +320,107 @@ cfg_path, xray_bin, work_root, domain, reality_host, upload_port = (
 with open(cfg_path) as f:
     cfg = json.load(f)
 
+cert_path = cfg["server"]["cert"]["cert_path"]
+with open(cert_path, "r") as f:
+    cert_pem = f.read()
+cert_der = ssl.PEM_cert_to_DER_cert(cert_pem)
+pinned_sha256 = hashlib.sha256(cert_der).hexdigest()
+
 inbounds = {i["id"]: i for i in cfg["server"]["inbounds"]}
 xhttp_in = inbounds["main"]
 reality_in = inbounds["reality-shared"]
 vmess_in = inbounds["vmess-shared"]
 
+secrets = [
+    s for s in [
+        xhttp_in.get("uuid"),
+        reality_in.get("uuid"),
+        reality_in.get("private_key"),
+        reality_in.get("public_key"),
+        reality_in.get("short_id"),
+        vmess_in.get("uuid"),
+        pinned_sha256,
+    ] if s
+]
+
+def redact(text):
+    out = text or ""
+    for s in secrets:
+        out = out.replace(s, "<REDACTED>")
+    return out.strip()
+
 clients = [
     ("xhttp-stream-up", 10801, {
-        "log": {"loglevel": "error"},
+        "log": {"loglevel": "warning"},
         "inbounds": [{"listen": "127.0.0.1", "port": 10801, "protocol": "socks", "settings": {"udp": False}}],
         "outbounds": [{
             "protocol": "vless",
-            "settings": {"vnext": [{"address": "127.0.0.1", "port": 443, "users": [{"id": xhttp_in["uuid"], "encryption": "none"}]}]},
+            "settings": {
+                "address": "127.0.0.1",
+                "port": 443,
+                "id": xhttp_in["uuid"],
+                "encryption": "none",
+            },
             "streamSettings": {
                 "network": "xhttp",
                 "security": "tls",
-                "tlsSettings": {"serverName": domain, "allowInsecure": True},
-                "xhttpSettings": {"host": domain, "path": xhttp_in["path"], "mode": "stream-up"},
+                "tlsSettings": {
+                    "serverName": domain,
+                    "pinnedPeerCertSha256": pinned_sha256,
+                },
+                "xhttpSettings": {
+                    "host": domain,
+                    "path": xhttp_in["path"],
+                    "mode": "stream-up",
+                },
             },
         }],
     }),
     ("shared-reality", 10802, {
-        "log": {"loglevel": "error"},
+        "log": {"loglevel": "warning"},
         "inbounds": [{"listen": "127.0.0.1", "port": 10802, "protocol": "socks", "settings": {"udp": False}}],
         "outbounds": [{
             "protocol": "vless",
-            "settings": {"vnext": [{"address": "127.0.0.1", "port": 443, "users": [{"id": reality_in["uuid"], "encryption": "none"}]}]},
+            "settings": {
+                "address": "127.0.0.1",
+                "port": 443,
+                "id": reality_in["uuid"],
+                "encryption": "none",
+            },
             "streamSettings": {
                 "network": "tcp",
                 "security": "reality",
                 "realitySettings": {
                     "serverName": reality_host,
                     "fingerprint": "chrome",
-                    "publicKey": reality_in["public_key"],
+                    "password": reality_in["public_key"],
                     "shortId": reality_in["short_id"],
                 },
             },
         }],
     }),
     ("same-port-vmess", 10803, {
-        "log": {"loglevel": "error"},
+        "log": {"loglevel": "warning"},
         "inbounds": [{"listen": "127.0.0.1", "port": 10803, "protocol": "socks", "settings": {"udp": False}}],
         "outbounds": [{
             "protocol": "vmess",
-            "settings": {"vnext": [{"address": "127.0.0.1", "port": 443, "users": [{"id": vmess_in["uuid"], "security": "auto"}]}]},
+            "settings": {
+                "address": "127.0.0.1",
+                "port": 443,
+                "id": vmess_in["uuid"],
+                "security": "auto",
+            },
             "streamSettings": {
                 "network": "ws",
                 "security": "tls",
-                "tlsSettings": {"serverName": domain, "allowInsecure": True},
-                "wsSettings": {"path": vmess_in["path"], "headers": {"Host": domain}},
+                "tlsSettings": {
+                    "serverName": domain,
+                    "pinnedPeerCertSha256": pinned_sha256,
+                },
+                "wsSettings": {
+                    "path": vmess_in["path"],
+                    "host": domain,
+                },
             },
         }],
     }),
@@ -382,73 +460,138 @@ def read_http_response(sock):
     return status_line, body
 
 procs = []
+log_files = {}
 try:
+    # Step A: Run `xray run -test` on each client fixture before starting.
     for name, port, ccfg in clients:
         cpath = os.path.join(work_root, f"client-{name}.json")
         with open(cpath, "w") as f:
             json.dump(ccfg, f)
         os.chmod(cpath, 0o600)
-        p = subprocess.Popen([xray_bin, "run", "-config", cpath], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        procs.append(p)
+        chk = subprocess.run(
+            [xray_bin, "run", "-test", "-config", cpath],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if chk.returncode != 0:
+            raise SystemExit(
+                f"client [{name}] xray run -test failed (rc={chk.returncode}):\n{redact(chk.stdout)}"
+            )
+    print("[PASS]   client fixtures passed xray run -test (xhttp-stream-up, shared-reality, same-port-vmess)", flush=True)
+
+    # Step B: Start all 3 client instances with captured log files for redacted diagnostics.
+    for name, port, _ in clients:
+        cpath = os.path.join(work_root, f"client-{name}.json")
+        lpath = os.path.join(work_root, f"client-{name}.log")
+        lf = open(lpath, "w+")
+        log_files[name] = (lpath, lf)
+        p = subprocess.Popen([xray_bin, "run", "-config", cpath], stdout=lf, stderr=subprocess.STDOUT)
+        procs.append((name, port, p))
 
     # Wait for all 3 SOCKS5 listeners to come up.
-    for _, port, _ in clients:
-        for _ in range(40):
+    for name, port, p in procs:
+        for _ in range(50):
+            if p.poll() is not None:
+                lpath, lf = log_files[name]
+                lf.flush()
+                diag = redact(open(lpath).read())
+                raise SystemExit(f"client [{name}] exited early (rc={p.returncode}):\n{diag}")
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                     break
             except OSError:
                 time.sleep(0.1)
         else:
-            raise SystemExit(f"xray client SOCKS5 :{port} did not become ready")
+            lpath, lf = log_files[name]
+            lf.flush()
+            diag = redact(open(lpath).read())
+            raise SystemExit(f"client [{name}] SOCKS5 :{port} did not become ready:\n{diag}")
 
-    # 1. XHTTP stream-up sustained chunked upload + SHA-256 verification (8 chunks x 256 KiB = 2 MiB).
-    s = socks5_connect(10801, "127.0.0.1", upload_port)
-    s.sendall(
-        f"POST /upload HTTP/1.1\r\nHost: 127.0.0.1:{upload_port}\r\n"
-        f"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n".encode()
-    )
-    h = hashlib.sha256()
-    total_sent = 0
-    for _ in range(8):
-        payload = os.urandom(256 * 1024)
-        h.update(payload)
-        total_sent += len(payload)
-        s.sendall(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
-        time.sleep(0.15)
-    s.sendall(b"0\r\n\r\n")
-    status, body = read_http_response(s)
-    s.close()
-    if "200" not in status:
-        raise SystemExit(f"xhttp stream-up upload failed: {status}")
-    res = json.loads(body.decode())
-    if res.get("bytes") != total_sent or res.get("sha256") != h.hexdigest():
-        raise SystemExit(f"xhttp stream-up hash mismatch: got={res} want_bytes={total_sent}")
+    def fail_with_diag(name, reason):
+        lpath, lf = log_files[name]
+        lf.flush()
+        diag = redact(open(lpath).read())
+        raise SystemExit(f"client [{name}] {reason}\n--- redacted client log ---\n{diag}")
 
-    # 2. Shared REALITY on port 443.
-    s = socks5_connect(10802, "127.0.0.1", upload_port)
-    s.sendall(f"GET /ping HTTP/1.1\r\nHost: 127.0.0.1:{upload_port}\r\nConnection: close\r\n\r\n".encode())
-    status, body = read_http_response(s)
-    s.close()
-    if "200" not in status or b"pong" not in body:
-        raise SystemExit(f"shared REALITY ping failed: {status} {body!r}")
+    # Protocol 1/3: VLESS + XHTTP (stream-up) sustained chunked upload + SHA-256 + incremental arrival.
+    try:
+        s = socks5_connect(10801, "127.0.0.1", upload_port)
+        s.sendall(
+            f"POST /upload HTTP/1.1\r\nHost: 127.0.0.1:{upload_port}\r\n"
+            f"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n".encode()
+        )
+        h = hashlib.sha256()
+        total_sent = 0
+        for _ in range(8):
+            payload = os.urandom(256 * 1024)
+            h.update(payload)
+            total_sent += len(payload)
+            s.sendall(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
+            time.sleep(0.20)
+        s.sendall(b"0\r\n\r\n")
+        status, body = read_http_response(s)
+        s.close()
+        if "200" not in status:
+            fail_with_diag("xhttp-stream-up", f"upload HTTP error: {status}")
+        res = json.loads(body.decode())
+        if res.get("bytes") != total_sent or res.get("sha256") != h.hexdigest():
+            fail_with_diag("xhttp-stream-up", f"hash/size mismatch: got={res} want_bytes={total_sent}")
+        if res.get("elapsed_ms", 0) < 500 or res.get("distinct_100ms_slots", 0) < 4:
+            fail_with_diag(
+                "xhttp-stream-up",
+                f"upload appears buffered instead of incremental streaming: elapsed_ms={res.get('elapsed_ms')} slots={res.get('distinct_100ms_slots')}",
+            )
+        print(
+            f"[PASS]   protocol 1/3: VLESS+XHTTP (stream-up) verified "
+            f"(bytes={total_sent}, sha256=match, elapsed_ms={res['elapsed_ms']}, slots={res['distinct_100ms_slots']})",
+            flush=True,
+        )
+    except SystemExit:
+        raise
+    except Exception as exc:
+        fail_with_diag("xhttp-stream-up", f"exception: {exc}")
 
-    # 3. Same-port VMess-WS on port 443.
-    s = socks5_connect(10803, "127.0.0.1", upload_port)
-    s.sendall(f"GET /ping HTTP/1.1\r\nHost: 127.0.0.1:{upload_port}\r\nConnection: close\r\n\r\n".encode())
-    status, body = read_http_response(s)
-    s.close()
-    if "200" not in status or b"pong" not in body:
-        raise SystemExit(f"same-port VMess ping failed: {status} {body!r}")
+    # Protocol 2/3: Shared REALITY on port 443.
+    try:
+        s = socks5_connect(10802, "127.0.0.1", upload_port)
+        s.sendall(f"GET /ping HTTP/1.1\r\nHost: 127.0.0.1:{upload_port}\r\nConnection: close\r\n\r\n".encode())
+        status, body = read_http_response(s)
+        s.close()
+        if "200" not in status or b"pong" not in body:
+            fail_with_diag("shared-reality", f"ping failed: {status} {body!r}")
+        print("[PASS]   protocol 2/3: VLESS+REALITY (shared :443) verified", flush=True)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        fail_with_diag("shared-reality", f"exception: {exc}")
+
+    # Protocol 3/3: Same-port VMess-WS on port 443.
+    try:
+        s = socks5_connect(10803, "127.0.0.1", upload_port)
+        s.sendall(f"GET /ping HTTP/1.1\r\nHost: 127.0.0.1:{upload_port}\r\nConnection: close\r\n\r\n".encode())
+        status, body = read_http_response(s)
+        s.close()
+        if "200" not in status or b"pong" not in body:
+            fail_with_diag("same-port-vmess", f"ping failed: {status} {body!r}")
+        print("[PASS]   protocol 3/3: VMess+WS (same-port :443) verified", flush=True)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        fail_with_diag("same-port-vmess", f"exception: {exc}")
 finally:
-    for p in procs:
+    for _, _, p in procs:
         p.terminate()
         try:
             p.wait(timeout=3)
         except subprocess.TimeoutExpired:
             p.kill()
+    for _, lf in log_files.values():
+        try:
+            lf.close()
+        except Exception:
+            pass
 PY
-    pass "real Xray clients verified: xhttp stream-up chunked upload (2 MiB SHA-256 match), shared REALITY (:443), same-port VMess (:443)"
 }
 
 json_domain() {
