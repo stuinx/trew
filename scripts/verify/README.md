@@ -38,3 +38,18 @@ INSTALL_DEPS=1 sh scripts/verify/verify-alpine-openrc.sh
 ## Known Release Blockers (Not Covered by This Script)
 - **ACME / `trew server cert renew` not implemented**: `internal/cert/cert.go` (`RenderRenewSystemd` / `RenderRenewOpenRC`) renders renewal units invoking `trew server cert renew --if-due --yes ...`, which does not exist in `cmd/trew` / `internal/core/cli.go`. Only self-signed and manual PEM import are currently delivered.
 - **Unit rendering via CLI**: These verification scripts invoke the production renderer `trew server units render --init systemd|openrc --service <name> --out <outDir>` directly so no hand-written unit files can mask production unit bugs (automated `install-units` / `enable` packaging is still separate).
+
+## Debian 13 AppArmor Minimal-Privilege Setup (Unbound)
+Debian 13 enforces `/etc/apparmor.d/usr.sbin.unbound`, which denies `trew-unbound` from reading `<outDir>/releases/*/unbound/unbound.conf` by default. **Never disable AppArmor.** Instead, install only the minimal read-only local override for your `outDir` (default `/var/lib/trew`, or custom `--out <outDir>`):
+
+```sh
+# 1. Inspect / verify current status (exits non-zero if rules are missing while AppArmor is active)
+trew server apparmor check --out /var/lib/trew
+
+# 2. Install minimal read-only rule for default /var/lib/trew (or replace with custom outDir)
+trew server apparmor render --out /var/lib/trew >> /etc/apparmor.d/local/usr.sbin.unbound
+apparmor_parser -r /etc/apparmor.d/usr.sbin.unbound
+
+# 3. Re-verify
+trew server apparmor check --out /var/lib/trew
+```

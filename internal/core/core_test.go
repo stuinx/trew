@@ -153,3 +153,13 @@ func TestRunServerUnitsRender(t *testing.T) {
 		t.Fatalf("unexpected openrc unit output:\n%s", out.String())
 	}
 }
+
+func TestRunServerAppArmorRender(t *testing.T) {
+	var out, errBuf strings.Builder
+	if err := RunServer([]string{"apparmor", "render", "--out", "/var/lib/trew"}, &out, &errBuf); err != nil {
+		t.Fatalf("apparmor render failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "/var/lib/trew/releases/*/unbound/unbound.conf r,") {
+		t.Fatalf("unexpected apparmor render output:\n%s", out.String())
+	}
+}

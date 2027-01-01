@@ -86,8 +86,38 @@ func RunServer(args []string, stdout, stderr io.Writer) error {
 		return runServerCert(args[1:], stdout, stderr)
 	case "units":
 		return runServerUnits(args[1:], stdout, stderr)
+	case "apparmor":
+		return runServerAppArmor(args[1:], stdout, stderr)
 	default:
-		return fmt.Errorf("unknown server subcommand %q (expected node|cert|units)", args[0])
+		return fmt.Errorf("unknown server subcommand %q (expected node|cert|units|apparmor)", args[0])
+	}
+}
+
+
+func runServerAppArmor(args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: trew server apparmor render|check [--out DIR]")
+	}
+	fs := newFS("server apparmor "+args[0], stderr)
+	outDir := fs.String("out", sys.DefaultOutDir, "runtime output directory")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	switch args[0] {
+	case "render":
+		_, err := io.WriteString(stdout, sys.RenderUnboundAppArmorLocal(*outDir))
+		return err
+	case "check":
+		res := sys.CheckUnboundAppArmor(*outDir, nil)
+		if err := writeJSON(stdout, res); err != nil {
+			return err
+		}
+		if !res.OK {
+			return fmt.Errorf("AppArmor local override %s is missing %d rule(s) for %s", res.LocalPath, len(res.MissingRules), res.OutDir)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown server apparmor action %q (expected render|check)", args[0])
 	}
 }
 
