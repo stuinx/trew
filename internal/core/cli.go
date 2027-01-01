@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stuinx/trew/internal/cert"
 	"github.com/stuinx/trew/internal/config"
 	"github.com/stuinx/trew/internal/protocol"
 	"github.com/stuinx/trew/internal/sys"
@@ -230,7 +232,7 @@ func runServerNode(args []string, stdout, stderr io.Writer) error {
 
 func runServerCert(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: trew server cert inspect|import|self-signed [flags]")
+		return errors.New("usage: trew server cert inspect|import|self-signed|renew [flags]")
 	}
 	fs := newFS("server cert "+args[0], stderr)
 	cfgPath := fs.String("config", DefaultConfigPath, "path to config.json")
@@ -273,6 +275,33 @@ func runServerCert(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		return writeJSON(stdout, st)
+	case "renew":
+		ifDue := fs.Bool("if-due", false, "only renew when missing, invalid, self-signed, or within --days of expiry")
+		_ = fs.Bool("yes", false, "non-interactive confirmation (for systemd/OpenRC renew units)")
+		force := fs.Bool("force", false, "force ACME renewal even if certificate is not due")
+		days := fs.Int("days", cert.DefaultRenewBeforeDays, "renew threshold in days before expiry")
+		webroot := fs.String("webroot", "", "override HTTP-01 webroot directory")
+		directory := fs.String("directory", "", "override ACME directory URL")
+		cfBase := fs.String("cf-api-base", "", "override Cloudflare API base URL")
+		noReload := fs.Bool("no-reload", false, "skip reloading trew-nginx after installing renewed cert")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		res, err := RenewServerCert(context.Background(), RenewCertOptions{
+			ConfigPath:      *cfgPath,
+			OutDir:          *outDir,
+			IfDue:           *ifDue,
+			Force:           *force,
+			RenewBeforeDays: *days,
+			WebrootDir:      *webroot,
+			DirectoryURL:    *directory,
+			CFAPIBaseURL:    *cfBase,
+			NoReload:        *noReload,
+		})
+		if err != nil {
+			return err
+		}
+		return writeJSON(stdout, res)
 	default:
 		return fmt.Errorf("unknown server cert action %q", args[0])
 	}

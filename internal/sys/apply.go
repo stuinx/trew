@@ -514,6 +514,34 @@ func restartService(ctx context.Context, initSys, svc string, runner Runner) err
 	}
 }
 
+// ReloadService reloads a managed service via the detected init system
+// (systemd reload-or-restart or OpenRC reload).
+func ReloadService(ctx context.Context, svc string, runner Runner) error {
+	if runner == nil {
+		runner = ExecRunner{}
+	}
+	rep, err := PreflightWithRunner(runner)
+	if err != nil {
+		return err
+	}
+	switch rep.InitSystem {
+	case InitSystemd:
+		out, err := runner.Run(ctx, "systemctl", "reload-or-restart", svc)
+		if err != nil {
+			return fmt.Errorf("reload %s: %w (%s)", svc, err, strings.TrimSpace(out))
+		}
+		return nil
+	case InitOpenRC:
+		out, err := runner.Run(ctx, "rc-service", svc, "reload")
+		if err != nil {
+			return fmt.Errorf("reload %s: %w (%s)", svc, err, strings.TrimSpace(out))
+		}
+		return nil
+	default:
+		return fmt.Errorf("reload %s: unsupported init system %q", svc, rep.InitSystem)
+	}
+}
+
 func stopService(ctx context.Context, initSys, svc string, runner Runner) error {
 	switch initSys {
 	case InitSystemd:
