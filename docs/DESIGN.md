@@ -16,14 +16,20 @@
 ## 3. Unified Protocol Matrix
 - **Server Pipeline A (HTTP path multiplexing via standalone Nginx)**:
   - Default Full install creates a single `VLESS + XHTTP + TLS` primary node.
+  - For CDN deployments, the recommended client mode is `packet-up`. Enable ECH when the CDN edge supports it. The origin keeps its own TLS certificate for the CDN-to-Nginx connection.
   - Additional `VLESS + XHTTP + TLS` nodes share domain/port/cert with independent UUID & path on `127.0.0.1:10081+`, with `client_max_body_size 0` and `proxy_request_buffering off`.
+  - An XHTTP inbound accepts optional `mode` and `extra` fields. Leave the server mode unset when clients need to use different XHTTP modes. Store `extra` as a JSON object encoded in a string. trew renders it as the `xhttpSettings.extra` object.
   - Legacy `VMess + WS + TLS` migration nodes support independent `host`, `sni`, `listen_port`, and `public_port` and can be removed cleanly after migration.
 - **Server Pipeline B (Direct / SNI passthrough)**:
+  - REALITY is an optional low-latency direct path.
   - `VLESS + REALITY + Vision` on a dedicated port or sharing the main TCP port via Nginx `stream_ssl_preread` (all HTTP virtual hosts on the main port listen on `127.0.0.1:10443 ssl proxy_protocol`, shared REALITY Xray inbounds enable `acceptProxyProtocol: true`, UDP `quic reuseport` stays on the main port once).
   - Relay preset (`RproxyS` and `nftables` L4 relays) renders firewall rules in Phase 0; full tunnel/forwarding service rendering arrives in Phase 1.
 - **Client Outbound Normalization**:
   - Single or batch paste of standard URIs: `vless://`, `vmess://`, `trojan://`, `ss://`, `socks5://` (with safe redacted errors and Unicode-safe deduplicated node IDs).
-  - `trew node relay-link --via host:port` rewrites dial address while preserving original TLS SNI, Host header, path, `mode`, `extra`, and REALITY parameters.
+  - `trew node relay-link --via host:port` can select a tested CDN edge address. It preserves the original TLS SNI, HTTP Host, path, `mode`, `extra`, ECH configuration, and REALITY parameters.
+  - The node's optional `ech_config_list` maps to Xray's `tlsSettings.echConfigList` and the VLESS URI's `ech` parameter. Xray can use a static ECHConfigList or query one from the CDN hostname's HTTPS DNS record. Use the CDN hostname as the SNI when dialing an IP.
+  - Client `extra` is a JSON object encoded in a string. It conditionally carries options such as `xmux`. An omitted `xmux` uses Xray defaults.
+  - Release acceptance for this path covers direct Nginx, the CDN hostname, and a tested CDN edge IP. Verify concurrent transfers with byte counts and hashes, and verify ECH acceptance independently of the HTTP status.
 - **FWD & Rproxy Isolation**:
   - `FWD0` runs inside main `trew-xray` (inherits gateway routing, allows detected LAN subnets, enables `sniffing(http,tls,quic)` with `routeOnly: true`).
   - `FWD1`, `RproxyS`, and `RproxyC` run as isolated `xray` processes only when enabled so changing main nodes never drops remote reverse-tunnel access.

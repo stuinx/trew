@@ -316,6 +316,9 @@ func runServerWizard(cfgPath, outDir string, reinstall, enterMenu bool, reader *
 	fmt.Fprintln(stdout, "安装完成！后续常用操作：")
 	fmt.Fprintln(stdout, "  - 进入管理菜单：运行 trew（交互终端）或 trew menu")
 	fmt.Fprintf(stdout, "  - 导出分享链接（含节点凭证，默认不在此回显）：%s\n", exportCmd)
+	fmt.Fprintln(stdout, "  - CDN 首选：客户端使用 XHTTP packet-up，CDN 支持 ECH 时可一并启用。")
+	fmt.Fprintln(stdout, "    如需指定 CDN 拨号 IP，用 trew node relay-link --via <IP:端口>，保留原域名。")
+	fmt.Fprintln(stdout, "    REALITY 可用于低延迟直连。")
 
 	// In an interactive terminal, automatically enter the management menu after setup succeeds,
 	// passing the buffered reader so any pre-buffered input bytes are preserved.

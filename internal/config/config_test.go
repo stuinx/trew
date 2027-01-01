@@ -107,3 +107,22 @@ func TestValidationDomainRealityAndPortConflicts(t *testing.T) {
 		t.Fatal("expected L4 relay port 443 conflict with server HTTPS")
 	}
 }
+
+func TestServerXHTTPExtraValidation(t *testing.T) {
+	cfg := DefaultServerConfig(PresetFull)
+	cfg.Server.Domain = "edge.example.com"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("legacy config should remain valid: %v", err)
+	}
+	cfg.Server.Inbounds[0].Mode = "packet-up"
+	cfg.Server.Inbounds[0].Extra = `{"noGRPCHeader":true}`
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid xhttp mode/extra should pass: %v", err)
+	}
+	for _, bad := range []string{`{`, `null`, `[]`, `"text"`, `{"a":1}{"b":2}`} {
+		cfg.Server.Inbounds[0].Extra = bad
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected server extra=%q to fail validation", bad)
+		}
+	}
+}

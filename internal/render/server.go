@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/stuinx/trew/internal/config"
+	"github.com/stuinx/trew/internal/protocol"
 )
 
 const (
@@ -152,6 +153,19 @@ func buildServerXray(s *config.ServerConfig) ([]httpRoute, []config.Inbound, []b
 			routes = append(routes, r)
 
 			if in.Protocol == config.InboundVLESSXHTTP {
+				xhttpSettings := map[string]any{"path": in.Path}
+				if mode := strings.TrimSpace(in.Mode); mode != "" {
+					xhttpSettings["mode"] = mode
+				}
+				if extra := strings.TrimSpace(in.Extra); extra != "" {
+					extraObj, err := protocol.ParseExtraObject(extra)
+					if err != nil {
+						return nil, nil, nil, fmt.Errorf("inbound %q: %w", in.ID, err)
+					}
+					if len(extraObj) > 0 {
+						xhttpSettings["extra"] = extraObj
+					}
+				}
 				ins = append(ins, map[string]any{
 					"tag":      in.ID,
 					"listen":   "127.0.0.1",
@@ -164,7 +178,7 @@ func buildServerXray(s *config.ServerConfig) ([]httpRoute, []config.Inbound, []b
 					"streamSettings": map[string]any{
 						"network":       "xhttp",
 						"security":      "none",
-						"xhttpSettings": map[string]any{"path": in.Path},
+						"xhttpSettings": xhttpSettings,
 					},
 				})
 			} else {

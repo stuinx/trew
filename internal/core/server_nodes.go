@@ -426,6 +426,8 @@ func inboundToProtocolNode(s *config.ServerConfig, in config.Inbound, hostOverri
 			SNI:        sni,
 			HostHeader: hostHdr,
 			Path:       in.Path,
+			Mode:       in.Mode,
+			Extra:      in.Extra,
 		}, nil
 
 	case config.InboundVMessWS:

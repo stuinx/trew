@@ -396,3 +396,50 @@ func TestRenderServerHTTP01Port80ChallengeAndNft(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderServerXHTTPModeAndExtraObject(t *testing.T) {
+	cfg := config.DefaultServerConfig(config.PresetFull)
+	cfg.Server.Domain = "edge.example.com"
+	cfg.Server.Inbounds = append(cfg.Server.Inbounds, config.Inbound{
+		ID:       "pkt-in",
+		Enabled:  true,
+		Protocol: config.InboundVLESSXHTTP,
+		UUID:     "22222222-2222-4222-8222-222222222222",
+		Path:     "/pkt-up",
+		Mode:     "packet-up",
+		Extra:    `{"noGRPCHeader":true,"scMaxEachPostBytes":1000000}`,
+	})
+
+	files, err := RenderServer(cfg)
+	if err != nil {
+		t.Fatalf("RenderServer: %v", err)
+	}
+	var xrayDoc map[string]any
+	for _, f := range files {
+		if f.Path == XrayServerPath {
+			if err := json.Unmarshal(f.Content, &xrayDoc); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	ins := xrayDoc["inbounds"].([]any)
+	defXS := ins[0].(map[string]any)["streamSettings"].(map[string]any)["xhttpSettings"].(map[string]any)
+	if _, hasMode := defXS["mode"]; hasMode {
+		t.Fatalf("default server xhttp inbound should omit mode: %v", defXS)
+	}
+	if _, hasExtra := defXS["extra"]; hasExtra {
+		t.Fatalf("default server xhttp inbound should omit extra: %v", defXS)
+	}
+
+	pktXS := ins[1].(map[string]any)["streamSettings"].(map[string]any)["xhttpSettings"].(map[string]any)
+	if pktXS["path"] != "/pkt-up" || pktXS["mode"] != "packet-up" {
+		t.Fatalf("unexpected server xhttpSettings: %v", pktXS)
+	}
+	extraObj, ok := pktXS["extra"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected server xhttpSettings.extra to be JSON object, got %T", pktXS["extra"])
+	}
+	if extraObj["noGRPCHeader"] != true || extraObj["scMaxEachPostBytes"] != float64(1000000) {
+		t.Fatalf("unexpected server xhttpSettings.extra: %v", extraObj)
+	}
+}

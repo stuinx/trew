@@ -565,6 +565,9 @@ func buildNodeOutbound(n *protocol.Node) map[string]any {
 		if cp.Mode != "" {
 			x["mode"] = cp.Mode
 		}
+		if extraObj, err := protocol.ParseExtraObject(cp.Extra); err == nil && len(extraObj) > 0 {
+			x["extra"] = extraObj
+		}
 		ss["xhttpSettings"] = x
 	case protocol.TransportWS:
 		ws := map[string]any{"path": cp.Path}
@@ -583,6 +586,9 @@ func buildNodeOutbound(n *protocol.Node) map[string]any {
 		}
 		if cp.Fingerprint != "" {
 			tlsCfg["fingerprint"] = cp.Fingerprint
+		}
+		if cp.ECHConfigList != "" {
+			tlsCfg["echConfigList"] = cp.ECHConfigList
 		}
 		ss["tlsSettings"] = tlsCfg
 	case protocol.SecurityReality:

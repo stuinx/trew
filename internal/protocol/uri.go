@@ -128,6 +128,10 @@ func ExportURI(n *Node) (string, error) {
 		if cp.Fingerprint != "" {
 			q.Set("fp", cp.Fingerprint)
 		}
+		if cp.ECHConfigList != "" {
+			// XTLS/Xray-core Discussion #716 (4.4.3): query parameter "ech" maps to tlsSettings.echConfigList
+			q.Set("ech", cp.ECHConfigList)
+		}
 		if cp.PublicKey != "" {
 			q.Set("pbk", cp.PublicKey)
 		}
@@ -163,6 +167,9 @@ func ExportURI(n *Node) (string, error) {
 		if cp.Security == SecurityTLS {
 			payload["tls"] = "tls"
 		}
+		if cp.ECHConfigList != "" {
+			payload["ech"] = cp.ECHConfigList
+		}
 		data, err := json.Marshal(payload)
 		if err != nil {
 			return "", err
@@ -192,6 +199,9 @@ func ExportURI(n *Node) (string, error) {
 		}
 		if cp.ServiceName != "" {
 			q.Set("serviceName", cp.ServiceName)
+		}
+		if cp.ECHConfigList != "" {
+			q.Set("ech", cp.ECHConfigList)
 		}
 		if cp.AllowInsecure {
 			q.Set("allowInsecure", "1")
@@ -293,6 +303,7 @@ func parseVLESS(raw string) (*Node, []string, error) {
 		Extra:         q.Get("extra"),
 		ServiceName:   q.Get("serviceName"),
 		Fingerprint:   q.Get("fp"),
+		ECHConfigList: q.Get("ech"),
 		PublicKey:     q.Get("pbk"),
 		ShortID:       q.Get("sid"),
 		AllowInsecure: q.Get("allowInsecure") == "1" || strings.EqualFold(q.Get("allowInsecure"), "true"),
@@ -325,7 +336,10 @@ func parseTrojan(raw string) (*Node, []string, error) {
 		SNI:           q.Get("sni"),
 		HostHeader:    q.Get("host"),
 		Path:          q.Get("path"),
+		Mode:          q.Get("mode"),
+		Extra:         q.Get("extra"),
 		ServiceName:   q.Get("serviceName"),
+		ECHConfigList: q.Get("ech"),
 		AllowInsecure: q.Get("allowInsecure") == "1" || strings.EqualFold(q.Get("allowInsecure"), "true"),
 	}
 	return n, nil, nil
@@ -350,16 +364,17 @@ func parseVMess(raw string) (*Node, []string, error) {
 		sec = SecurityTLS
 	}
 	n := &Node{
-		Protocol:   ProtocolVMess,
-		Host:       strField(m, "add"),
-		Port:       port,
-		UUID:       strField(m, "id"),
-		Remark:     strField(m, "ps"),
-		Transport:  strField(m, "net"),
-		Security:   sec,
-		HostHeader: strField(m, "host"),
-		Path:       strField(m, "path"),
-		SNI:        strField(m, "sni"),
+		Protocol:      ProtocolVMess,
+		Host:          strField(m, "add"),
+		Port:          port,
+		UUID:          strField(m, "id"),
+		Remark:        strField(m, "ps"),
+		Transport:     strField(m, "net"),
+		Security:      sec,
+		HostHeader:    strField(m, "host"),
+		Path:          strField(m, "path"),
+		SNI:           strField(m, "sni"),
+		ECHConfigList: strField(m, "ech"),
 	}
 	return n, nil, nil
 }

@@ -141,3 +141,76 @@ func TestRenderClientFullStack(t *testing.T) {
 		t.Fatalf("unexpected wg0.conf:\n%s", byPath[WireGuardClientPath])
 	}
 }
+
+func TestRenderClientXHTTPExtraObjectAndECH(t *testing.T) {
+	cfg := config.DefaultClientConfig()
+	cfg.Client.Nodes = []protocol.Node{
+		{
+			ID:        "legacy",
+			Protocol:  protocol.ProtocolVLESS,
+			Host:      "legacy.example.com",
+			Port:      443,
+			UUID:      "11111111-1111-4111-8111-111111111111",
+			Transport: protocol.TransportXHTTP,
+			Security:  protocol.SecurityTLS,
+			Path:      "/legacy",
+			SNI:       "legacy.example.com",
+		},
+		{
+			ID:            "xhttp-full",
+			Protocol:      protocol.ProtocolVLESS,
+			Host:          "edge.example.com",
+			Port:          443,
+			UUID:          "22222222-2222-4222-8222-222222222222",
+			Transport:     protocol.TransportXHTTP,
+			Security:      protocol.SecurityTLS,
+			Path:          "/pkt",
+			HostHeader:    "edge.example.com",
+			Mode:          "packet-up",
+			Extra:         `{"noGRPCHeader":true,"scMaxEachPostBytes":1000000}`,
+			SNI:           "edge.example.com",
+			ECHConfigList: "edge.example.com+udp://1.1.1.1",
+		},
+	}
+
+	files, err := RenderClient(cfg, "/var/lib/trew/rules")
+	if err != nil {
+		t.Fatalf("RenderClient: %v", err)
+	}
+	var xrayDoc map[string]any
+	for _, f := range files {
+		if f.Path == XrayClientPath {
+			if err := json.Unmarshal(f.Content, &xrayDoc); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	obs := xrayDoc["outbounds"].([]any)
+	legacySS := obs[0].(map[string]any)["streamSettings"].(map[string]any)
+	if _, hasExtra := legacySS["xhttpSettings"].(map[string]any)["extra"]; hasExtra {
+		t.Fatalf("legacy node should not emit extra: %v", legacySS["xhttpSettings"])
+	}
+	if _, hasECH := legacySS["tlsSettings"].(map[string]any)["echConfigList"]; hasECH {
+		t.Fatalf("legacy node should not emit echConfigList: %v", legacySS["tlsSettings"])
+	}
+
+	fullSS := obs[1].(map[string]any)["streamSettings"].(map[string]any)
+	xs := fullSS["xhttpSettings"].(map[string]any)
+	if xs["path"] != "/pkt" || xs["host"] != "edge.example.com" || xs["mode"] != "packet-up" {
+		t.Fatalf("unexpected xhttpSettings top-level fields: %v", xs)
+	}
+	extraObj, ok := xs["extra"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected xhttpSettings.extra to be a JSON object, got %T (%v)", xs["extra"], xs["extra"])
+	}
+	if extraObj["noGRPCHeader"] != true || extraObj["scMaxEachPostBytes"] != float64(1000000) {
+		t.Fatalf("unexpected xhttpSettings.extra contents: %v", extraObj)
+	}
+	if _, hasXMUX := extraObj["xmux"]; hasXMUX {
+		t.Fatalf("xmux must not be hardcoded: %v", extraObj)
+	}
+	ts := fullSS["tlsSettings"].(map[string]any)
+	if ts["echConfigList"] != "edge.example.com+udp://1.1.1.1" {
+		t.Fatalf("unexpected tlsSettings.echConfigList: %v", ts)
+	}
+}
