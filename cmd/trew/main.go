@@ -16,7 +16,11 @@ import (
 	"github.com/stuinx/trew/internal/sys"
 )
 
-var version = "v0.1.0-dev"
+var (
+	version              = "v0.1.0-dev"
+	isInteractiveTermFn  = core.IsInteractiveTerminal
+	defaultMenuConfigLoc = core.DefaultConfigPath
+)
 
 func main() {
 	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
@@ -30,6 +34,11 @@ func main() {
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
+		if isInteractiveTermFn(stdin, stdout) {
+			if _, err := os.Stat(defaultMenuConfigLoc); err == nil {
+				return core.RunMenu([]string{"--config", defaultMenuConfigLoc}, stdin, stdout, stderr)
+			}
+		}
 		printUsage(stdout)
 		return nil
 	}
@@ -37,6 +46,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "version", "-v", "--version":
 		fmt.Fprintf(stdout, "trew %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 		return nil
+	case "setup":
+		return core.RunSetup(args[1:], stdin, stdout, stderr)
 	case "menu":
 		return core.RunMenu(args[1:], stdin, stdout, stderr)
 	case "web":
@@ -82,6 +93,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage: trew <command> [flags]
 
 Commands:
+  setup      Interactive Chinese first-install wizard for Server (full)
   menu       Interactive status and operations
   web        Serve the embedded HTTPS administration panel
   update     Run the installed release updater

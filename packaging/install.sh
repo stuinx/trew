@@ -3,11 +3,12 @@ set -eu
 
 usage() {
     cat <<'HELP'
-Usage: install.sh [--mirror HTTPS_URL | --offline-dir DIR] [--check] [--update]
+Usage: install.sh [--mirror HTTPS_URL | --offline-dir DIR] [--check] [--update] [--setup]
 Install verified trew, Xray (pinned 26.12.22) and mosdns (pinned v5.3.4) for Debian 12/13 or Alpine OpenRC.
 The release directory contains SHA256SUMS, trew-linux-ARCH, Xray-linux-TARGET.zip
 and mosdns-linux-ARCH.zip for amd64 or arm64. A mirror serves this same layout.
 --check verifies and stages the binaries without installing packages or files.
+--setup launches the interactive trew Server setup wizard after installation.
 HELP
 }
 
@@ -19,12 +20,14 @@ base=$default_base
 offline=
 check=0
 update=0
+setup=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --mirror) [ "$#" -gt 1 ] || die "Missing HTTPS mirror URL"; base=${2%/}; shift ;;
         --offline-dir) [ "$#" -gt 1 ] || die "Missing offline directory"; offline=$2; shift ;;
         --check) check=1 ;;
         --update) update=1 ;;
+        --setup) setup=1 ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown argument: $1" ;;
     esac
@@ -119,9 +122,43 @@ install_atomic() {
 install_atomic "$stage/$trew_asset" /usr/local/bin/trew 0755
 install_atomic "$stage/xray" /usr/local/bin/xray 0755
 install_atomic "$stage/mosdns" /usr/local/bin/mosdns 0755
+self_is_regular_file() {
+    case "$0" in
+        ""|-*|/dev/fd/*|/proc/self/fd/*|/dev/stdin) return 1 ;;
+    esac
+    [ -f "$0" ] && [ -r "$0" ]
+}
+
+stage_installer_copy() {
+    if self_is_regular_file; then
+        cp "$0" "$stage/install.sh"
+        return 0
+    fi
+    # Process substitution (e.g. bash <(wget -qO- ...)) exposes $0 as /dev/fd/N, which cannot be
+    # installed directly. Re-fetch the official install.sh from the selected release source and
+    # verify it against SHA256SUMS when an entry is present.
+    if awk '$2 == "install.sh" || $2 == "*install.sh" { found=1 } END { exit !found }' "$stage/SHA256SUMS"; then
+        verify install.sh
+    else
+        get install.sh
+    fi
+    [ -s "$stage/install.sh" ] || die "Fetched install.sh is empty"
+}
+
 if [ "$update" = 0 ]; then
-    install_atomic "$0" "$state/install.sh" 0755
+    stage_installer_copy
+    install_atomic "$stage/install.sh" "$state/install.sh" 0755
     printf '%s\n' "$base" > "$stage/release-url"
     install_atomic "$stage/release-url" "$state/release-url" 0644
 fi
-printf '%s\n' "trew, Xray and mosdns installed. Use trew apply to activate your configuration."
+printf '%s\n' "trew, Xray and mosdns installed. Use trew setup (first install) or trew apply to activate your configuration."
+
+if [ "$setup" = 1 ] && [ "$update" = 0 ]; then
+    if [ -t 0 ] && [ -t 1 ]; then
+        exec /usr/local/bin/trew setup
+    elif [ -r /dev/tty ] && [ -w /dev/tty ]; then
+        exec /usr/local/bin/trew setup </dev/tty >/dev/tty
+    else
+        printf '%s\n' "trew installed, but no interactive terminal is available. Run 'trew setup' in an interactive terminal."
+    fi
+fi
