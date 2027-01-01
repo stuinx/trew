@@ -38,10 +38,10 @@ For a one-command interactive Server (`full`) first install, pass `--setup` to t
 bash <(wget -qO- "<RELEASE_BASE_URL>/install.sh") --setup --mirror "<RELEASE_BASE_URL>"
 ```
 
-- When invoked via process substitution (`/dev/fd/N`), `install.sh` re-fetches the official `install.sh` from the selected release source (verifying it against `SHA256SUMS` when listed) before saving `/usr/local/lib/trew/install.sh`, so re-running the installer and `trew update` remain reliable.
+- When invoked via process substitution (`/dev/fd/N`), `install.sh` requires `install.sh` to be listed in `SHA256SUMS` and verifies it from the selected release source before replacing any installed binary or saving `/usr/local/lib/trew/install.sh`; if `install.sh` is missing from `SHA256SUMS` or fails verification, installation aborts without touching existing binaries. Regular-file offline invocations (e.g. `sh packaging/install.sh --offline-dir ...`) continue to copy the local script directly even when `SHA256SUMS` omits `install.sh`.
 - `--check`, `--update`, and plain `--offline-dir` installs without `--setup` stay completely non-interactive.
-- `trew setup` walks through domain, actual listen port, public NAT port, and TLS certificate mode (ACME HTTP-01, existing PEM, or self-signed), writes `/etc/trew/config.json` only after confirmation, applies services, and prints the explicit `trew server node export` command without echoing credentials by default.
-- If `/etc/trew/config.json` already exists, `trew setup` and bare `trew` (in an interactive TTY) open `trew menu` without overwriting existing configuration. Non-TTY invocations of bare `trew` keep printing CLI help.
+- `trew setup` walks through domain, actual listen port, public NAT port, and TLS certificate mode (ACME HTTP-01, existing PEM, or self-signed), writes `/etc/trew/config.json` atomically without clobbering existing files only after confirmation, applies services, prints the explicit `trew server node export` command without echoing credentials by default, and automatically enters `trew menu` when running in an interactive TTY.
+- If `/etc/trew/config.json` already exists, `trew setup` opens `trew menu` without overwriting existing configuration. In an interactive TTY, bare `trew` opens `trew menu` only when both `/etc/trew/config.json` and `/var/lib/trew/applied-config.json` exist; if `config.json` exists but has not been applied yet, bare `trew` prompts you to finish certificate setup or run `trew apply` (or run `trew menu` explicitly) and prints CLI help instead. Non-TTY invocations of bare `trew` always print CLI help.
 
 ### Reproducing Process Substitution Verification Offline
 
