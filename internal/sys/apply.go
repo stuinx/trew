@@ -130,13 +130,27 @@ func ApplyServer(cfg *config.Config, cfgPath, outDir string, runner Runner) erro
 		started = append(started, svc)
 	}
 
-	// 6. Record last successfully applied config snapshot.
-	if strings.TrimSpace(cfgPath) != "" {
-		if err := config.SaveAppliedSnapshot(cfgPath, cfg); err != nil {
-			return fmt.Errorf("save applied snapshot: %w", err)
-		}
+	// 6. Record previously active config to cfgPath+".prev", then persist current active config.
+	if err := recordAppliedConfig(cfgPath, outDir, cfg); err != nil {
+		return fmt.Errorf("save applied snapshot: %w", err)
 	}
 	return nil
+}
+
+func recordAppliedConfig(cfgPath, outDir string, cfg *config.Config) error {
+	activePath := filepath.Join(outDir, "applied-config.json")
+	if strings.TrimSpace(cfgPath) != "" {
+		if info, err := os.Stat(activePath); err == nil && info.Size() > 0 {
+			prevActive, err := config.Load(activePath)
+			if err != nil {
+				return fmt.Errorf("load active config %s: %w", activePath, err)
+			}
+			if err := config.SaveAppliedSnapshot(cfgPath, prevActive); err != nil {
+				return err
+			}
+		}
+	}
+	return config.Save(activePath, cfg)
 }
 
 // Rollback restores cfgPath+".prev" and re-applies it.
@@ -151,6 +165,9 @@ func Rollback(cfgPath, outDir string, runner Runner) error {
 	}
 	if err := config.Save(cfgPath, prevCfg); err != nil {
 		return fmt.Errorf("restore config %s: %w", cfgPath, err)
+	}
+	if prevCfg.Role == config.RoleClient {
+		return ApplyClient(prevCfg, cfgPath, outDir, "", runner)
 	}
 	return ApplyServer(prevCfg, cfgPath, outDir, runner)
 }

@@ -66,10 +66,14 @@ func Apply(cfgPath, outDir string, runner sys.Runner) error {
 	if err != nil {
 		return err
 	}
-	if cfg.Role != config.RoleServer {
-		return errors.New("apply currently supports role=server only")
+	switch cfg.Role {
+	case config.RoleServer:
+		return sys.ApplyServer(cfg, cfgPath, normalizeOutDir(outDir), runner)
+	case config.RoleClient:
+		return sys.ApplyClient(cfg, cfgPath, normalizeOutDir(outDir), "", runner)
+	default:
+		return errors.New("apply requires role=server or role=client")
 	}
-	return sys.ApplyServer(cfg, cfgPath, normalizeOutDir(outDir), runner)
 }
 
 // Rollback restores cfgPath+".prev" and re-applies it.

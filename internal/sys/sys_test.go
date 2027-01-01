@@ -210,27 +210,44 @@ func TestApplyServerSuccessWritesPrevSnapshotAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// First apply records applied-config.json; .prev is not written yet because there is no prior active config.
 	mr := newSystemdMockRunner()
 	if err := ApplyServer(cfg, cfgPath, outDir, mr); err != nil {
-		t.Fatalf("ApplyServer failed: %v", err)
+		t.Fatalf("first ApplyServer failed: %v", err)
 	}
-
 	target, err := os.Readlink(filepath.Join(outDir, "current"))
 	if err != nil || !strings.Contains(target, "releases") {
 		t.Fatalf("unexpected current symlink target: %q err=%v", target, err)
 	}
-	prevCfg, err := config.Load(cfgPath + ".prev")
-	if err != nil {
-		t.Fatalf("expected .prev snapshot after successful apply: %v", err)
+	if _, err := os.Stat(cfgPath + ".prev"); !os.IsNotExist(err) {
+		t.Fatal(".prev should not exist after first-ever apply with no prior active config")
 	}
-	if prevCfg.Server.Domain != "a.example.com" {
-		t.Fatalf("unexpected .prev domain: %q", prevCfg.Server.Domain)
+	activeCfg, err := config.Load(filepath.Join(outDir, "applied-config.json"))
+	if err != nil || activeCfg.Server.Domain != "a.example.com" {
+		t.Fatalf("expected applied-config.json to hold cfg1, got %+v err=%v", activeCfg, err)
 	}
 
+	// Second apply (cfg2) promotes cfg1 from applied-config.json to cfgPath+".prev".
 	cfg.Server.Domain = "b.example.com"
 	if err := config.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)
 	}
+	if err := ApplyServer(cfg, cfgPath, outDir, mr); err != nil {
+		t.Fatalf("second ApplyServer failed: %v", err)
+	}
+	prevCfg, err := config.Load(cfgPath + ".prev")
+	if err != nil {
+		t.Fatalf("expected .prev snapshot after second apply: %v", err)
+	}
+	if prevCfg.Server.Domain != "a.example.com" {
+		t.Fatalf("unexpected .prev domain: got %q, want a.example.com", prevCfg.Server.Domain)
+	}
+	activeCfg, err = config.Load(filepath.Join(outDir, "applied-config.json"))
+	if err != nil || activeCfg.Server.Domain != "b.example.com" {
+		t.Fatalf("expected applied-config.json to hold cfg2, got %+v err=%v", activeCfg, err)
+	}
+
+	// Rollback restores cfg1 (a.example.com).
 	if err := Rollback(cfgPath, outDir, mr); err != nil {
 		t.Fatalf("Rollback failed: %v", err)
 	}
@@ -239,7 +256,7 @@ func TestApplyServerSuccessWritesPrevSnapshotAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	if restored.Server.Domain != "a.example.com" {
-		t.Fatalf("rollback did not restore domain: got %q", restored.Server.Domain)
+		t.Fatalf("rollback did not restore cfg1 domain: got %q", restored.Server.Domain)
 	}
 
 	mr.runFunc = func(name string, args ...string) (string, error) {

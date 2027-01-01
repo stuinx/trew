@@ -11,6 +11,7 @@ import (
 
 	"github.com/stuinx/trew/internal/config"
 	"github.com/stuinx/trew/internal/core"
+	"github.com/stuinx/trew/internal/dns"
 	"github.com/stuinx/trew/internal/doh"
 	"github.com/stuinx/trew/internal/sys"
 )
@@ -50,10 +51,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return cmdRollback(args[1:], stdout, stderr)
 	case "server":
 		return core.RunServer(args[1:], stdout, stderr)
+	case "client":
+		return core.RunClient(args[1:], stdin, stdout, stderr)
 	case "node":
 		return core.RunNode(args[1:], stdin, stdout, stderr)
 	case "_doh":
 		return cmdDoH(args[1:], stderr)
+	case "_dns":
+		return cmdDNS(args[1:], stderr)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return nil
@@ -71,9 +76,10 @@ Commands:
   validate   Validate config.json
   preflight  Inspect OS, init system, container, and Nginx capabilities [--json]
   status     Show config, active release, services, and TLS certificate status
-  apply      Render, validate offline, and atomically activate Server configuration
+  apply      Render, validate offline, and atomically activate Server or Client configuration
   rollback   Restore last applied config.json.prev and re-activate
   server     Manage Server nodes (node list|add|enable|disable|del|export) and certs (cert inspect|import|self-signed)
+  client     Manage Client nodes (node list|add|del|export), rules (rules sync), and takeover (takeover confirm|recover)
   node       Parse or rewrite share links (parse [--batch] [URI] | relay-link --via HOST:PORT [URI])
   version    Print version and platform
   help       Show this help`)
@@ -173,4 +179,15 @@ func cmdDoH(args []string, stderr io.Writer) error {
 		return err
 	}
 	return doh.ListenAndServe(*listen, *upstream)
+}
+
+func cmdDNS(args []string, stderr io.Writer) error {
+	fs := newFS("_dns", stderr)
+	listen := fs.String("listen", dns.DefaultListenAddr, "listen address")
+	upstream := fs.String("upstream", dns.DefaultUpstream, "upstream DNS address")
+	adlist := fs.String("adlist", "", "adblock domain list file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return dns.ListenAndServe(*listen, *upstream, *adlist)
 }

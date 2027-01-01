@@ -16,6 +16,12 @@ const (
 	ServiceRproxyS = "trew-rproxys"
 	ServiceDoH     = "trew-doh"
 	ServiceNft     = "trew-nft"
+
+	ServiceMosdns  = "trew-mosdns"
+	ServiceDNS     = "trew-dns"
+	ServiceFWD1    = "trew-fwd1"
+	ServiceRproxyC = "trew-rproxyc"
+	ServiceWG      = "trew-wg"
 )
 
 // AllServerServices lists all managed Server services in canonical order.
@@ -25,6 +31,18 @@ var AllServerServices = []string{
 	ServiceXray,
 	ServiceRproxyS,
 	ServiceNginx,
+	ServiceNft,
+}
+
+// AllClientServices lists all managed Client services in canonical order.
+var AllClientServices = []string{
+	ServiceMosdns,
+	ServiceDNS,
+	ServiceXray,
+	ServiceFWD1,
+	ServiceRproxyS,
+	ServiceRproxyC,
+	ServiceWG,
 	ServiceNft,
 }
 
@@ -76,7 +94,7 @@ WantedBy=multi-user.target
 	case ServiceXray:
 		conf := filepath.Join(cur, "xray/config.json")
 		return fmt.Sprintf(`[Unit]
-Description=trew Xray Server
+Description=trew Xray service
 After=network-online.target
 Wants=network-online.target
 
@@ -143,6 +161,94 @@ ExecStop=-/usr/sbin/nft delete table ip trew
 WantedBy=multi-user.target
 `, conf, conf), nil
 
+	case ServiceMosdns:
+		conf := filepath.Join(cur, "mosdns/config.yaml")
+		return fmt.Sprintf(`[Unit]
+Description=trew Client mosdns v5 split DNS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/mosdns start -c %s
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+`, conf), nil
+
+	case ServiceDNS:
+		adlist := filepath.Join(out, "rules/reject-list.txt")
+		return fmt.Sprintf(`[Unit]
+Description=trew built-in :53 DNS adblock & stats service
+After=network-online.target trew-mosdns.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%s _dns --listen :53 --upstream 127.0.0.1:5341 --adlist %s
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+`, DefaultBinaryPath, adlist), nil
+
+	case ServiceFWD1:
+		conf := filepath.Join(cur, "fwd1/config.json")
+		return fmt.Sprintf(`[Unit]
+Description=trew isolated FWD1 Xray instance
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/xray run -config %s
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+`, conf), nil
+
+	case ServiceRproxyC:
+		conf := filepath.Join(cur, "rproxyc/config.json")
+		return fmt.Sprintf(`[Unit]
+Description=trew isolated RproxyC Xray bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/xray run -config %s
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+`, conf), nil
+
+	case ServiceWG:
+		conf := filepath.Join(cur, "wireguard/wg0.conf")
+		return fmt.Sprintf(`[Unit]
+Description=trew WireGuard tunnel (wg0)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/wg-quick up %s
+ExecStop=/usr/bin/wg-quick down %s
+
+[Install]
+WantedBy=multi-user.target
+`, conf, conf), nil
+
 	default:
 		return "", fmt.Errorf("unknown service %q", service)
 	}
@@ -202,7 +308,7 @@ start_pre() {
 		conf := filepath.Join(cur, "xray/config.json")
 		return fmt.Sprintf(`#!/sbin/openrc-run
 name="trew-xray"
-description="trew Xray Server"
+description="trew Xray service"
 command="/usr/local/bin/xray"
 command_args="run -config %s"
 command_background=true
@@ -264,6 +370,89 @@ stop() {
     eend 0
 }
 `, conf), nil
+
+	case ServiceMosdns:
+		conf := filepath.Join(cur, "mosdns/config.yaml")
+		return fmt.Sprintf(`#!/sbin/openrc-run
+name="trew-mosdns"
+description="trew Client mosdns v5 split DNS"
+command="/usr/local/bin/mosdns"
+command_args="start -c %s"
+command_background=true
+pidfile="/run/trew-mosdns.pid"
+
+depend() {
+    need net
+}
+`, conf), nil
+
+	case ServiceDNS:
+		adlist := filepath.Join(out, "rules/reject-list.txt")
+		return fmt.Sprintf(`#!/sbin/openrc-run
+name="trew-dns"
+description="trew built-in :53 DNS adblock & stats service"
+command="%s"
+command_args="_dns --listen :53 --upstream 127.0.0.1:5341 --adlist %s"
+command_background=true
+pidfile="/run/trew-dns.pid"
+
+depend() {
+    need net
+}
+`, DefaultBinaryPath, adlist), nil
+
+	case ServiceFWD1:
+		conf := filepath.Join(cur, "fwd1/config.json")
+		return fmt.Sprintf(`#!/sbin/openrc-run
+name="trew-fwd1"
+description="trew isolated FWD1 Xray instance"
+command="/usr/local/bin/xray"
+command_args="run -config %s"
+command_background=true
+pidfile="/run/trew-fwd1.pid"
+
+depend() {
+    need net
+}
+`, conf), nil
+
+	case ServiceRproxyC:
+		conf := filepath.Join(cur, "rproxyc/config.json")
+		return fmt.Sprintf(`#!/sbin/openrc-run
+name="trew-rproxyc"
+description="trew isolated RproxyC Xray bridge"
+command="/usr/local/bin/xray"
+command_args="run -config %s"
+command_background=true
+pidfile="/run/trew-rproxyc.pid"
+
+depend() {
+    need net
+}
+`, conf), nil
+
+	case ServiceWG:
+		conf := filepath.Join(cur, "wireguard/wg0.conf")
+		return fmt.Sprintf(`#!/sbin/openrc-run
+name="trew-wg"
+description="trew WireGuard tunnel (wg0)"
+
+depend() {
+    need net
+}
+
+start() {
+    ebegin "Starting trew WireGuard wg0"
+    /usr/bin/wg-quick up %s
+    eend $?
+}
+
+stop() {
+    ebegin "Stopping trew WireGuard wg0"
+    /usr/bin/wg-quick down %s
+    eend $?
+}
+`, conf, conf), nil
 
 	default:
 		return "", fmt.Errorf("unknown service %q", service)
