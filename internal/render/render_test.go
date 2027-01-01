@@ -277,3 +277,76 @@ func TestRenderServerDecoyFileMode(t *testing.T) {
 	}
 	t.Fatalf("missing %s", DecoyIndexPath)
 }
+
+func TestRenderServerXHTTPOfficialH2CGrpcPass(t *testing.T) {
+	cfg := config.DefaultServerConfig(config.PresetFull)
+	cfg.Server.Domain = "vpn.trew-test.local"
+	cfg.Server.Inbounds[0].Path = "/xhttp-h2c"
+	cfg.Server.Inbounds = append(cfg.Server.Inbounds,
+		config.Inbound{
+			ID:       "vmess-same",
+			Protocol: config.InboundVMessWS,
+			Enabled:  true,
+			UUID:     "22222222-2222-4222-8222-222222222222",
+			Path:     "/vmess-ws",
+		},
+		config.Inbound{
+			ID:            "reality-shared",
+			Protocol:      config.InboundVLESSReality,
+			Enabled:       true,
+			ShareMainPort: true,
+			ListenPort:    443,
+			UUID:          "33333333-3333-4333-8333-333333333333",
+			RealityTarget: "reality.trew-test.local:443",
+			PrivateKey:    "privkey",
+			PublicKey:     "pubkey",
+			ShortID:       "0123456789abcdef",
+		},
+	)
+
+	files, err := RenderServer(cfg)
+	if err != nil {
+		t.Fatalf("RenderServer: %v", err)
+	}
+	byPath := map[string]string{}
+	for _, f := range files {
+		byPath[f.Path] = string(f.Content)
+	}
+
+	nginx := byPath[NginxServerPath]
+	idx := strings.Index(nginx, "location /xhttp-h2c {")
+	if idx < 0 {
+		t.Fatalf("missing XHTTP location block:\n%s", nginx)
+	}
+	end := strings.Index(nginx[idx:], "}")
+	xhttpBlock := nginx[idx : idx+end+1]
+	for _, want := range []string{
+		"grpc_pass grpc://127.0.0.1:10080;",
+		"grpc_set_header Host $host;",
+		"client_max_body_size 0;",
+		"grpc_buffer_size 16k;",
+		"grpc_read_timeout 600s;",
+		"grpc_send_timeout 600s;",
+		"client_body_timeout 600s;",
+	} {
+		if !strings.Contains(xhttpBlock, want) {
+			t.Fatalf("XHTTP nginx block missing %q:\n%s", want, xhttpBlock)
+		}
+	}
+	for _, forbidden := range []string{"proxy_pass", "proxy_http_version 1.1"} {
+		if strings.Contains(xhttpBlock, forbidden) {
+			t.Fatalf("XHTTP nginx block should use h2c grpc_pass, not %q:\n%s", forbidden, xhttpBlock)
+		}
+	}
+
+	if !strings.Contains(nginx, "location /vmess-ws {") || !strings.Contains(nginx, `proxy_set_header Upgrade $http_upgrade;`) {
+		t.Fatalf("VMess-WS location missing websocket proxy_pass:\n%s", nginx)
+	}
+
+	xray := byPath[XrayServerPath]
+	for _, want := range []string{`"acceptProxyProtocol": true`, `"flow": "xtls-rprx-vision"`, `"xver": 0`} {
+		if !strings.Contains(xray, want) {
+			t.Fatalf("Xray config missing REALITY setting %s:\n%s", want, xray)
+		}
+	}
+}

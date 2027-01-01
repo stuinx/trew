@@ -107,7 +107,11 @@ func runServerAppArmor(args []string, stdout, stderr io.Writer) error {
 	}
 	switch args[0] {
 	case "render":
-		_, err := io.WriteString(stdout, sys.RenderUnboundAppArmorLocal(*outDir))
+		snippet, err := sys.RenderUnboundAppArmorLocalSafe(*outDir)
+		if err != nil {
+			return err
+		}
+		_, err = io.WriteString(stdout, snippet)
 		return err
 	case "check":
 		res := sys.CheckUnboundAppArmor(*outDir, nil)

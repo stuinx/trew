@@ -86,3 +86,61 @@ func TestCheckUnboundAppArmor(t *testing.T) {
 		}
 	})
 }
+
+func TestAppArmorCustomOutDirSpacesGlobsAndValidation(t *testing.T) {
+	t.Run("spaces_are_quoted_and_check_passes", func(t *testing.T) {
+		outDir := "/opt/my trew/var"
+		snippet, err := RenderUnboundAppArmorLocalSafe(outDir)
+		if err != nil {
+			t.Fatalf("RenderUnboundAppArmorLocalSafe: %v", err)
+		}
+		for _, want := range []string{
+			`"/opt/my trew/var/current/unbound/unbound.conf" r,`,
+			`"/opt/my trew/var/releases/*/unbound/unbound.conf" r,`,
+		} {
+			if !strings.Contains(snippet, want) {
+				t.Fatalf("expected quoted rule %s in:\n%s", want, snippet)
+			}
+		}
+
+		mr := newSystemdMockRunner()
+		mr.files[AppArmorEnabledSysPath] = "Y\n"
+		mr.stats[DefaultUnboundAppArmorProfile] = true
+		mr.files[DefaultUnboundAppArmorLocalPath] = "# empty\n"
+		missingRes := CheckUnboundAppArmor(outDir, mr)
+		if missingRes.OK || len(missingRes.InstallCommands) == 0 || !strings.Contains(missingRes.InstallCommands[0], "'/opt/my trew/var'") {
+			t.Fatalf("expected shell-quoted install command for space path, got %+v", missingRes)
+		}
+
+		mr.files[DefaultUnboundAppArmorLocalPath] = snippet
+		okRes := CheckUnboundAppArmor(outDir, mr)
+		if !okRes.OK || len(okRes.MissingRules) != 0 {
+			t.Fatalf("expected CheckUnboundAppArmor OK for quoted space rules, got %+v", okRes)
+		}
+	})
+
+	t.Run("glob_metacharacters_in_outdir_are_escaped_while_release_wildcard_preserved", func(t *testing.T) {
+		outDir := "/srv/trew*[1]?{a,b}"
+		rules, err := UnboundAppArmorRulesSafe(outDir)
+		if err != nil {
+			t.Fatalf("UnboundAppArmorRulesSafe: %v", err)
+		}
+		want0 := `"/srv/trew\*\[1\]\?\{a,b\}/current/unbound/unbound.conf" r,`
+		want1 := `"/srv/trew\*\[1\]\?\{a,b\}/releases/*/unbound/unbound.conf" r,`
+		if len(rules) != 2 || rules[0] != want0 || rules[1] != want1 {
+			t.Fatalf("unexpected escaped rules:\ngot:  %q\nwant: [%q %q]", rules, want0, want1)
+		}
+	})
+
+	t.Run("rejects_newline_injection_and_relative_paths", func(t *testing.T) {
+		for _, bad := range []string{"/var/lib/trew\n/** rwk,", "relative/trew/dir"} {
+			if _, err := RenderUnboundAppArmorLocalSafe(bad); err == nil {
+				t.Fatalf("expected error for invalid outDir %q", bad)
+			}
+			res := CheckUnboundAppArmor(bad, newSystemdMockRunner())
+			if res.OK || res.Error == "" {
+				t.Fatalf("expected CheckUnboundAppArmor to fail for %q, got %+v", bad, res)
+			}
+		}
+	})
+}

@@ -395,7 +395,7 @@ events {
 			if r.Inbound.Protocol == config.InboundVMessWS {
 				b.WriteString(fmt.Sprintf("\n        location %s {\n            if ($http_upgrade != \"websocket\") { return 404; }\n            proxy_pass http://127.0.0.1:%d;\n            proxy_http_version 1.1;\n            proxy_set_header Upgrade $http_upgrade;\n            proxy_set_header Connection \"upgrade\";\n            proxy_set_header Host $host;\n            proxy_buffering off;\n            proxy_request_buffering off;\n            proxy_read_timeout 600s;\n            proxy_send_timeout 600s;\n        }\n", r.Inbound.Path, r.Backend))
 			} else {
-				b.WriteString(fmt.Sprintf("\n        location %s {\n            proxy_pass http://127.0.0.1:%d;\n            proxy_http_version 1.1;\n            proxy_set_header Host $host;\n            client_max_body_size 0;\n            proxy_buffering off;\n            proxy_request_buffering off;\n            proxy_read_timeout 600s;\n            proxy_send_timeout 600s;\n        }\n", r.Inbound.Path, r.Backend))
+				b.WriteString(fmt.Sprintf("\n        location %s {\n            grpc_pass grpc://127.0.0.1:%d;\n            grpc_set_header Host $host;\n            grpc_set_header X-Real-IP $remote_addr;\n            grpc_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n            client_max_body_size 0;\n            grpc_buffer_size 16k;\n            grpc_read_timeout 600s;\n            grpc_send_timeout 600s;\n            client_body_timeout 600s;\n        }\n", r.Inbound.Path, r.Backend))
 			}
 		}
 		b.WriteString("    }\n")
